@@ -30,6 +30,7 @@ FunASR 的 `generate()` 返回的 `text` 是**带空格的分字形式**
 from __future__ import annotations
 
 import re
+import sys
 import threading
 from typing import List, Sequence, Tuple
 
@@ -103,6 +104,34 @@ def _norm_hotwords(raw) -> Tuple[str, ...]:
     return tuple(x for x in (_normalize_entry(s) for s in items) if x)
 
 
+def _explicit_pairs() -> frozenset:
+    """当前配置里的显式映射对 `(错写, 正写)`。
+
+    供 `_guard_matches` 判断「这条替换是用户写死的，必须放行」。
+
+    缓存由 `_matcher()` 在重建时一并写入（同一个配置指纹），
+    这里只做兜底：若尚未写入（例如一次识别都没跑过），就地算一次。
+    """
+    cached = _CACHE.get('__explicit__')
+    if isinstance(cached, frozenset):
+        return cached
+    pairs = set()
+    try:
+        asr = _hotword_cfg()
+        for entry in _norm_hotwords(asr.get("hotwords")):
+            norm = _normalize_entry(entry)
+            for sep in ("=>", "->", "→"):
+                if sep in norm:
+                    wrong, _, right = norm.partition(sep)
+                    wrong, right = wrong.strip(), right.strip()
+                    if wrong and right:
+                        pairs.add((wrong, right))
+                    break
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    return frozenset(pairs)
+
+
 def _guard_matches(text: str, matches: list) -> List[dict]:
     """过滤掉「窗口对齐错误」造成的误伤。
 
@@ -116,6 +145,16 @@ def _guard_matches(text: str, matches: list) -> List[dict]:
     错位窗口的首字（朴 pu）和目标首字（智 zhi）读音不符，直接丢弃。
 
     跨语言替换（`欧拉玛 -> Ollama`）不比较长度：中英文词长本就不可比。
+
+    **显式映射（`错=对`）必须无条件放行**（KB-ASR-021）：
+    用户已经明确写了「这个错就该改成那个」，拼音判据只适用于
+    **自动发现**的模糊匹配。而且 `GPE->TP1` 这种纯字母映射，
+    拼音比对必然失败（`_to_pinyin_key('GPE')` 原样返回），
+    若也过守卫就永远纠不了。
+
+    **重叠替换必须剔除**：`细胞线->漆包线` 与模糊池的
+    `包线->绕包线` 会在同一位置重叠，两个都应用会拼出乱码
+    （`漆绕包线`）。规则：按区间去重，保留**先出现的（显式优先）长匹配**。
     """
     kept = []
     for m in matches:
@@ -123,6 +162,14 @@ def _guard_matches(text: str, matches: list) -> List[dict]:
         replacement = str(m.get("replacement", ""))
         if not original or not replacement:
             continue
+
+        # 显式映射：用户写死的「错->对」，无条件信任。
+        # matcher 的 as_dict() 不告诉你这条是不是显式的（实测字段只有
+        # original/replacement/score/start/end），所以用配置里的显式表反查。
+        if (original, replacement) in _explicit_pairs():
+            kept.append(m)
+            continue
+
         same_script_len_ok = True
         if _is_cjk(original[0]) and _is_cjk(replacement[0]):
             # 中文词必须**等长**：窗口比目标词短/长都说明是错位匹配。
@@ -130,6 +177,9 @@ def _guard_matches(text: str, matches: list) -> List[dict]:
             if len(original) != len(replacement):
                 same_script_len_ok = False
         if not same_script_len_ok:
+            continue
+        # 纯 ASCII 的模糊替换同样不可信（牌号已排除出模糊池，这里兜底）
+        if not _is_cjk(original[0]) and not _is_cjk(replacement[0]):
             continue
         try:
             head_ok = _similar_head(original[0], replacement[0])
@@ -139,6 +189,32 @@ def _guard_matches(text: str, matches: list) -> List[dict]:
             head_ok, typo_ok = True, True
         if head_ok and typo_ok:
             kept.append(m)
+
+    return _drop_overlaps(kept)
+
+
+def _drop_overlaps(matches: List[dict]) -> List[dict]:
+    """剔除互相重叠的替换（KB-ASR-021）。
+
+    同一段文本上两个替换区间重叠时，只能应用一个，否则会拼出乱码。
+    优先级：区间更长的先赢（`细胞线` 胜 `包线`）；
+    等长时显式的先赢；再相同则按出现位置靠前的赢。
+    """
+    ordered = sorted(
+        matches,
+        key=lambda m: (
+            -int(m.get("end", 0) - m.get("start", 0)),          # 长的优先
+            0 if (str(m.get("kind", "")) == "explicit" or m.get("explicit")) else 1,
+            int(m.get("start", 0)),
+        ),
+    )
+    kept: List[dict] = []
+    for m in ordered:
+        s, e = int(m.get("start", 0)), int(m.get("end", 0))
+        if any(not (e <= int(k.get("start", 0)) or s >= int(k.get("end", 0)))
+               for k in kept):
+            continue          # 与已保留项重叠，丢弃
+        kept.append(m)
     return kept
 
 
@@ -224,11 +300,75 @@ def _split_for_fuzzy(hotwords: Sequence[str]):
     return explicit, fuzzy
 
 
+def _load_matcher_module():
+    """按**文件路径**加载 funasr 的热词匹配模块，绕过包的 `__init__`（KB-PERF-022）。
+
+    **为什么必须绕过**（实测数据，本机 2026-11-17）：
+
+        from funasr.utils.postprocess_hotwords import ...      9.41 s  torch✓ funasr✓ 4470 模块
+        按路径 spec_from_file_location 加载同一文件            0.03 s  torch✗ funasr✗   102 模块
+
+    原因不在这个文件本身（它只 import os/re/dataclasses/typing，
+    pypinyin/rapidfuzz 还是函数内懒导入），而是 `funasr/__init__.py` 里有
+    `import_submodules(__name__)`，**递归导入整个包 → torch**。
+
+    这条路径的严重性：`apply_hotwords` 在 `_transcribe()` 里被**三档引擎共用**，
+    所以哪怕用 SenseVoice/Paraformer-ONNX（本意是不碰 torch），
+    **第一次真正识别时仍会把 funasr+torch 拉回来**，多花约 9 秒、多占几百 MB。
+    KB-PERF-016 把 start 从 11.75 s 压到 1.86 s，但那只覆盖了「开麦」，
+    没覆盖「第一次识别」——本条正是补上这个缺口。
+
+    已验证：按路径加载与包内导入的**匹配结果完全一致**（四句测试逐字相同）。
+    """
+    import importlib.util
+    import site
+    from pathlib import Path
+
+    for base in site.getsitepackages():
+        target = Path(base) / "funasr" / "utils" / "postprocess_hotwords.py"
+        if not target.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location(
+            "_ocr_hotword_matcher", str(target))
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        # 先放进 sys.modules，避免模块内部自引用时重复执行
+        sys.modules.setdefault("_ocr_hotword_matcher", module)
+        spec.loader.exec_module(module)
+        return module
+    return None
+
+
+_MATCHER_MODULE = None
+_MATCHER_TRIED = False
+
+
+def _matcher_module():
+    """取热词匹配模块（懒加载，只试一次）。"""
+    global _MATCHER_MODULE, _MATCHER_TRIED
+    if _MATCHER_TRIED:
+        return _MATCHER_MODULE
+    _MATCHER_TRIED = True
+    try:
+        _MATCHER_MODULE = _load_matcher_module()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[热词] 加载匹配模块失败: {exc}")
+        _MATCHER_MODULE = None
+    return _MATCHER_MODULE
+
+
 def _similar_head(a: str, b: str) -> bool:
     """两个字读音是否足够接近（按整字拼音做模糊比）。"""
     if a == b:
         return True
-    from funasr.utils.postprocess_hotwords import _to_pinyin_key
+    # 同上：按路径加载，避免把 funasr 整包（含 torch）拉进来
+    module = _matcher_module()
+    if module is None:
+        return True
+    _to_pinyin_key = getattr(module, '_to_pinyin_key', None)
+    if _to_pinyin_key is None:
+        return True
 
     pa, pb = _to_pinyin_key(a), _to_pinyin_key(b)
     if not pa or not pb:
@@ -247,9 +387,14 @@ def _similar_head(a: str, b: str) -> bool:
 def _build(hotwords: Sequence[str], threshold: float, fuzzy: bool):
     """构建匹配器；依赖缺失返回 None（降级）。"""
     global _WARNED
-    try:
-        from funasr.utils.postprocess_hotwords import build_postprocess_hotword_matcher
-    except Exception:
+    # 按路径加载，绕过 funasr 包的 __init__（否则会 import 整个包 → torch，
+    # 首次调用多花约 9 秒，见 _load_matcher_module 的说明）
+    module = _matcher_module()
+    if module is None:
+        return None
+    build_postprocess_hotword_matcher = getattr(
+        module, 'build_postprocess_hotword_matcher', None)
+    if build_postprocess_hotword_matcher is None:
         return None
     try:
         return build_postprocess_hotword_matcher(
@@ -295,8 +440,22 @@ def _matcher():
         if key in _CACHE:
             return _CACHE[key] or None
         matcher = _build_cached(hotwords, threshold, fuzzy)
+        # 显式映射对与 matcher 用同一个配置指纹缓存，一起失效、一起重建。
+        # 不能只 `_CACHE.clear()`——那样 __explicit__ 也会被清掉，
+        # 而 _guard_matches 每次调用都要用，会退化成每次重新解析配置。
+        pairs = set()
+        for entry in _norm_hotwords(asr.get("hotwords")):
+            norm = _normalize_entry(entry)
+            for sep in ("=>", "->", "→"):
+                if sep in norm:
+                    wrong, _, right = norm.partition(sep)
+                    wrong, right = wrong.strip(), right.strip()
+                    if wrong and right:
+                        pairs.add((wrong, right))
+                    break
         _CACHE.clear()          # 只保留最新配置，避免无限增长
         _CACHE[key] = matcher if matcher is not None else False
+        _CACHE['__explicit__'] = frozenset(pairs)
     return matcher
 
 
@@ -327,10 +486,26 @@ def apply_hotwords(text: str) -> str:
             return text
         # 逐个校验：若存在对齐异常的替换，退回只应用通过校验的那些。
         applied = _guard_matches(text, [m.as_dict() for m in matches])
+        if not applied:
+            # 没有任何替换通过守卫 → 必须原样返回。
+            # （旧实现这里会落到下面的循环，空列表不执行、恰好返回原文；
+            #  但一旦守卫只拦掉一部分，坐标问题就暴露了，见下。）
+            return text
         if len(applied) == len(matches):
             return fixed
+        # ⚠️ 坐标语义（踩过的坑）：
+        # `matcher.apply_text` 返回的 start/end 是**相对原文**的偏移。
+        # 若按 start 倒序就地替换，前面（更靠前）的替换会让后面替换的
+        # end 偏移失效——除非替换与被替换**等长**。
+        # 本模块的守卫保证了中文替换等长（`_is_plausible_typo` 要求长度相同），
+        # 但跨语言替换（`欧拉玛` → `Ollama`）不等长，倒序仍然安全：
+        # 因为倒序处理时，后面（更大的 start）先替换，它左侧的文本还没变，
+        # 所以剩余替换的 start/end 依旧有效。
+        #
+        # 结论：**必须严格倒序**（不能只 reverse=True 依赖稳定排序，
+        # 同 start 的多项也要保证从后往前应用）。
         out = text
-        for m in sorted(applied, key=lambda x: x["start"], reverse=True):
+        for m in sorted(applied, key=lambda x: (x["start"], x["end"]), reverse=True):
             out = out[: m["start"]] + m["replacement"] + out[m["end"]:]
         return out or text
     except Exception:

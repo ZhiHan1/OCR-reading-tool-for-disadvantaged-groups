@@ -34,13 +34,13 @@
   html[data-theme="light"] .btn.primary:hover {
     box-shadow: 0 9px 22px -9px rgba(88,66,205,0.6), inset 0 1px 0 rgba(255,255,255,.32);
   }
-  html[data-theme="light"] .talk-btn {
-    box-shadow: 0 10px 26px -14px rgba(88,66,205,0.5), inset 0 1px 0 rgba(255,255,255,.32);
-  }
-  html[data-theme="light"] .talk-btn:hover {
-    box-shadow: 0 14px 32px -14px rgba(88,66,205,0.6), inset 0 1px 0 rgba(255,255,255,.32);
-  }
-  html[data-theme="light"] .talk-btn.recording {
+  /* ⚠ 原来这里是 `.talk-btn` 三条规则，但 DOM 里**没有这个 class**
+     （语音按钮是 `C.btn(... id:'talk-btn')` → `class="btn primary"`，
+     只有 `classList.toggle("recording")`）。所以：
+     - 前两条（base / :hover）与上面的 `.btn.primary` 完全重复且永不生效 → 删除；
+     - 第三条是「录音中」的亮色特例，语义明确，改成 `#talk-btn.recording` 让它真正生效。
+     （KB-PERF-037） */
+  html[data-theme="light"] #talk-btn.recording {
     color: #ffffff; box-shadow: 0 10px 26px -14px rgba(229,70,106,0.5);
   }
 

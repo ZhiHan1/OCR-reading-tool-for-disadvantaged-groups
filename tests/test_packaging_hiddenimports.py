@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 SPEC = ROOT / "OCR_Reader_Web.spec"
+QML_SPEC = ROOT / "OCR_Reader_Qml.spec"
 SERVICE = ROOT / "core" / "translation_service.py"
 
 
@@ -89,7 +90,18 @@ class DynamicImportPackagingTest(unittest.TestCase):
         # 若有人把那一行删掉，上面 test_gui_hidden_imports_cover_all_backends 会失败。
         self.assertFalse(fake_missing, "spec 里缺少 core.gguf_translation_model")
 
-    def _gui_hidden_block(self) -> str:
+    def test_qml_spec_gui_hidden_imports_cover_all_backends(self):
+        """QML 版 spec 同样用 importlib 动态加载翻译后端，必须覆盖同一张表。"""
+        spec = QML_SPEC.read_text(encoding="utf-8")
+        gui_hidden = self._gui_hidden_block(spec)
+        missing = sorted(m for m in self.targets if m not in gui_hidden)
+        self.assertEqual(
+            missing, [],
+            "这些翻译后端必须写进 OCR_Reader_Qml.spec 的 gui_hidden："
+            f"{missing}",
+        )
+
+    def _gui_hidden_block(self, spec=None) -> str:
         """截取 gui_hidden = [...] 这一段。
 
         不能用非贪婪 `.*?\\]`：列表里每个元素都是带引号的字符串，
@@ -97,11 +109,12 @@ class DynamicImportPackagingTest(unittest.TestCase):
         （如 `scipy.linalg` 没有，但注释里可能有）会提前截断。
         改用「从 `gui_hidden = [「开始，到下一个顶层赋值 `worker_hidden` 之前」。
         """
-        start = self.spec.find("gui_hidden")
+        spec = self.spec if spec is None else spec
+        start = spec.find("gui_hidden")
         self.assertGreaterEqual(start, 0, "spec 里没找到 gui_hidden 定义")
-        end = self.spec.find("worker_hidden", start)
+        end = spec.find("worker_hidden", start)
         self.assertGreater(end, start, "spec 里没找到 worker_hidden，无法界定 gui_hidden 范围")
-        return self.spec[start:end]
+        return spec[start:end]
 
 
 if __name__ == "__main__":

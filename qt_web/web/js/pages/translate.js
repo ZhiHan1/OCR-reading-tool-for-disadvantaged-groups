@@ -8,25 +8,10 @@
   const A = window.APP;
   const C = A.components;
 
-  /* 显示名 → 语言代码（与后端 core/language_utils.py 的 LANG_NAMES 一致） */
-  const CODES = {
-    自动检测: "auto",
-    英语: "en",
-    中文: "zh",
-    日语: "ja",
-    韩语: "ko",
-    法语: "fr",
-    德语: "de",
-    西班牙语: "es",
-    俄语: "ru",
-  };
-
-  function nameOf(code) {
-    const hit = Object.keys(CODES).filter(function (k) {
-      return CODES[k] === code;
-    });
-    return hit.length ? hit[0] : "自动检测";
-  }
+  /* 语言代码表统一放在 ui/components.js（KB-PERF-030）。
+     原来自带一份 CODES，与 settings.js 的 LANG_CODES 是同一张表的两份副本；
+     现在只用共享版本，改语言列表只需改一处。 */
+  const nameOf = C.langName;
 
   A.pages.translate = {
     title: "翻译",
@@ -59,14 +44,14 @@
       return (
         C.card(
           "原文",
-          "输入要翻译的文字",
+          "",
           '<textarea class="ta" id="tr-input" style="height:120px" placeholder="在此输入或粘贴要翻译的内容…"></textarea>' +
             langs +
             row
         ) +
         C.card(
           "译文",
-          "翻译结果（只读）",
+          "",
           '<textarea class="ta" id="tr-output" readonly style="height:120px" placeholder="翻译结果将显示在这里…"></textarea>',
           { cls: "enter-up" }
         )
@@ -78,11 +63,10 @@
       const output = A.qs("#tr-output", root);
       const status = A.qs("#tr-status", root);
 
+      /* 状态上色统一走 C.paintStatus（KB-PERF-030）：
+         原来 translate.js 与 tts.js 各有一份逐字相同的 setStatus。 */
       function setStatus(text, kind) {
-        if (!status) return;
-        status.textContent = text;
-        status.style.color =
-          kind === "err" ? "var(--ink-rose)" : kind === "ok" ? "var(--ink-green)" : "";
+        C.paintStatus(status, text, kind);
       }
 
       /* 注意：旧 UI 的翻译页没有「从结果区带入原文」这个功能，
@@ -98,8 +82,8 @@
         A.bridge
           .call("translate", {
             text: text,
-            source: CODES[A.qs("#tr-source", root).value] || "auto",
-            target: CODES[A.qs("#tr-target", root).value] || "zh",
+            source: C.langCode(A.qs("#tr-source", root).value),
+            target: C.langCode(A.qs("#tr-target", root).value) || "zh",
           })
           .then(function (res) {
             if (!res || !res.ok) {

@@ -237,13 +237,46 @@ class TestTranslationControllerNoDeadCallbacks(unittest.TestCase):
         self.assertNotIn("app.translation.on_status_update", src)
 
     def test_main_api_switches_still_use_controller(self):
-        """switch_model 仍要经控制器走（4 处调用），别被误删。"""
+        """启停/切换翻译模型必须仍经控制器走，别被误删。
+
+        **为什么从「≥4 处」改成「≥2 处 + 精确断言」**（KB-PERF-023）：
+        原实现有 2 处在 `_test_provider` 里为了「测完再还原」而临时切换全局模型
+        （`switch_model("custom_openai")` + 还原）。那段代码本身是缺陷——
+        它会临时改写**全局 config**，而后台翻译线程同时在读，存在竞态。
+        现在改为构造独立实例试译，那 2 处随之删除，属于**有意删除**。
+
+        保留的保护意图：
+        - 启用本地 / 启用在线这两条路径必须仍走 `app.translation.switch_model`；
+        - 不得绕过控制器直连 `translation_service.switch_model`；
+        - `_test_provider` 不得再切换全局模型。
+        """
         src = (ROOT / "qt_web" / "api.py").read_text(encoding="utf-8")
+        actions_src = (ROOT / "controllers" / "app_actions.py").read_text(encoding="utf-8")
+        src = src + "\n" + actions_src
         self.assertGreaterEqual(
             src.count("app.translation.switch_model"),
-            4,
-            "api.py 里的 app.translation.switch_model 调用少了，检查是否误删",
+            2,
+            "启用本地/在线模型的 switch_model 调用被误删了（至少 2 处）",
         )
+        # 必须经控制器，不能直连 service（历史上正是直连导致回调签名错位）
+        self.assertNotIn(
+            "translation_service.switch_model", src,
+            "切换模型必须经 TranslationController，不能直连 translation_service",
+        )
+        # 测试连接不得再改动全局模型状态
+        import ast
+
+        tree = ast.parse(actions_src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_test_provider":
+                code = ast.unparse(node)
+                self.assertNotIn(
+                    "switch_model", code,
+                    "_test_provider 不得切换全局模型："
+                    "后台翻译线程同时在读 config，存在竞态（KB-PERF-023）",
+                )
+                return
+        self.fail("找不到 _test_provider")
 
 
 class TestSharedHelpersAreSingleSource(unittest.TestCase):
@@ -337,6 +370,43 @@ class TestDetectKind(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(detect_kind(self._write(tmp, "model: [unclosed\n")))
             self.assertIsNone(detect_kind(self._write(tmp, "- 这不是 dict\n")))
+
+
+class TestTranslationManagerNoDeadPrompt(unittest.TestCase):
+    """``TranslationManager.build_prompt`` 已删除，不得再写回来。
+
+    提示词现在只有 ``core/custom_openai_translation_model.py`` 里的一份
+    （``_build_prompt``），自动翻译与手动翻译都经 ``generate()`` 走同一后端。
+    ``TranslationManager`` 那份副本从来没被调用过——两份提示词长期并存，
+    改其中一份就会出现「自动翻译好使、手动翻译格式不一致」。
+
+    为什么用 AST 而不是 ``hasattr``：``hasattr`` 只证明「现在没有」，
+    证明不了「不会被加回来」；直接检查类体里有没有定义该方法，
+    才会在有人复制粘贴回来时立刻变红。
+    """
+
+    def _method_names(self):
+        cls = _class_node(ROOT / "controllers" / "translation_manager.py", "TranslationManager")
+        self.assertIsNotNone(cls, "找不到 TranslationManager")
+        return _method_names(cls)
+
+    def test_build_prompt_not_redefined(self):
+        self.assertNotIn(
+            "build_prompt",
+            self._method_names(),
+            "TranslationManager.build_prompt 是死代码（无调用点），"
+            "提示词请改 core/custom_openai_translation_model.py::_build_prompt",
+        )
+
+    def test_no_unused_language_utils_import(self):
+        """随 build_prompt 一起删掉的 import，别只删一半。"""
+        src = (ROOT / "controllers" / "translation_manager.py").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "from core.language_utils import",
+            src,
+            "language_utils 的两个函数只为 build_prompt 而导入，"
+            "build_prompt 删除后这个 import 就是死的",
+        )
 
 
 if __name__ == "__main__":

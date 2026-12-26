@@ -16,12 +16,47 @@ DEFAULTS = [
 ]
 
 
+# 判断一个模型目录是否**真的可用**（KB-PERF-043）。
+#
+# 原来只认 FunASR 的 `config.yaml + model.pt`，而 ONNX 模型
+# （`sensevoice-onnx` / `paraformer-onnx`）根本没有这两个文件，
+# 于是设置页把它们显示成「不可用」——但 worker 其实能正常加载。
+# 用户会因此误以为模型坏了、或被迫去选 859 MB 的 FunASR 版。
+_ONNX_WEIGHTS = ('model.int8.onnx', 'model.onnx', 'model.fp16.onnx')
+
+
+def is_onnx_model_dir(directory) -> bool:
+    """目录里是否有 sherpa-onnx 权重。"""
+    if not directory.is_dir():
+        return False
+    return any((directory / name).is_file() for name in _ONNX_WEIGHTS)
+
+
+def _model_available(directory) -> bool:
+    """模型目录可用 = ONNX 权重齐全，或 FunASR 的 config.yaml + model.pt 齐全。"""
+    if is_onnx_model_dir(directory):
+        return True
+    return (directory / 'model.pt').is_file() and (directory / 'config.yaml').is_file()
+
+
 def inspect_model(path, base=None):
+    """校验并返回一个 **FunASR** 模型目录。
+
+    ⚠ ONNX 模型（`sensevoice-onnx` / `paraformer-onnx`）**不走这里**：
+    它们由 `qt_web/voice_pipeline` 的 sherpa-onnx 路径加载
+    （`_prepare_sensevoice` / `_prepare_paraformer_onnx`），
+    交给 FunASR 的 `AutoModel` 会报 "model ... is not registered"。
+    界面只需要知道它们**可用**，用 `_model_available()` 判断即可。
+    """
     directory = resolve_path(path, base)
     if not directory.exists():
         raise ValueError(f'模型路径不存在，请重新导入：{directory}')
     if not directory.is_dir():
         raise ValueError('请选择完整模型文件夹，而不是单个权重文件')
+    if is_onnx_model_dir(directory):
+        raise ValueError(
+            '这是 ONNX 模型目录，由语音管线直接加载，不需要在此登记；'
+            '请在设置页选择引擎，而不是导入为 FunASR 模型')
     config = directory / 'config.yaml'
     if not config.is_file() or not (directory / 'model.pt').is_file():
         raise ValueError('缺少 config.yaml 或 model.pt，请选择完整的 FunASR 模型目录')
@@ -71,8 +106,8 @@ class ModelRegistry:
 
     def list(self):
         return [dict(item, path=str(resolve_path(item['path'], self.base)),
-                     available=(resolve_path(item['path'], self.base) / 'model.pt').is_file()
-                     and (resolve_path(item['path'], self.base) / 'config.yaml').is_file()) for item in self.records()]
+                     available=_model_available(resolve_path(item['path'], self.base)))
+                for item in self.records()]
 
     def get(self, model_id):
         item = next((m for m in self.records() if m['id'] == model_id), None)

@@ -1,0 +1,195 @@
+{
+  "env": {
+    "pyside6": "6.12.0",
+    "qt": "6.12.0",
+    "python": "3.14.8",
+    "pyside_path": "C:\\Users\\籽寒\\AppData\\Local\\Programs\\Python\\Python314\\Lib\\site-packages\\PySide6"
+  },
+  "config": {
+    "window": "1100x680（Main.qml，与 qt_web/main.py 的 desired_w/h 一致）",
+    "minimum": "860x560",
+    "runs": 3,
+    "settle_ms": 700,
+    "backdrop": "DWMWA_SYSTEMBACKDROP_TYPE=2（Mica），QT_QPA_DISABLE_REDIRECTION_SURFACE=1",
+    "style": "FluentWinUI3"
+  },
+  "runs": [
+    {
+      "run": 1,
+      "process_start_ms": 349.5981000014581,
+      "engine_load_ms": 629.3435000116006,
+      "first_frame_ms": 989.2250999982934,
+      "gui_ws_mb": 193.46484375,
+      "gui_commit_mb": 143.890625,
+      "child_procs": [],
+      "window": [
+        1100,
+        680
+      ],
+      "dpr": 1.25,
+      "mica_readback": 2,
+      "printwindow_ok": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "shot_home": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-home-17484.png",
+        "colors": 4333,
+        "size": [
+          1377,
+          889
+        ],
+        "saved_as": "shot-home.png"
+      },
+      "shot_theme": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-theme-17484.png",
+        "colors": 1871,
+        "size": [
+          1377,
+          889
+        ],
+        "saved_as": "shot-theme.png"
+      },
+      "shot_home_light": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-home-light-17484.png",
+        "colors": 661,
+        "size": [
+          1377,
+          889
+        ],
+        "saved_as": "shot-home-light.png"
+      },
+      "shot_theme_light": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-theme-light-17484.png",
+        "colors": 421,
+        "size": [
+          1377,
+          889
+        ],
+        "saved_as": "shot-theme-light.png"
+      },
+      "qml_line_count": 1622
+    },
+    {
+      "run": 2,
+      "process_start_ms": 414.6088999987114,
+      "engine_load_ms": 747.3797999846283,
+      "first_frame_ms": 1170.769799995469,
+      "gui_ws_mb": 192.453125,
+      "gui_commit_mb": 142.78515625,
+      "child_procs": [],
+      "window": [
+        1100,
+        680
+      ],
+      "dpr": 1.25,
+      "mica_readback": 2,
+      "printwindow_ok": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "shot_home": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-home-29732.png",
+        "colors": 4376,
+        "size": [
+          1377,
+          889
+        ]
+      },
+      "shot_theme": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-theme-29732.png",
+        "colors": 1335,
+        "size": [
+          1377,
+          889
+        ]
+      },
+      "shot_home_light": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-home-light-29732.png",
+        "colors": 1115,
+        "size": [
+          1377,
+          889
+        ]
+      },
+      "shot_theme_light": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-theme-light-29732.png",
+        "colors": 628,
+        "size": [
+          1377,
+          889
+        ]
+      },
+      "qml_line_count": 1622
+    },
+    {
+      "run": 3,
+      "process_start_ms": 348.6230999988038,
+      "engine_load_ms": 691.6575999930501,
+      "first_frame_ms": 1048.6798999772873,
+      "gui_ws_mb": 198.66015625,
+      "gui_commit_mb": 146.42578125,
+      "child_procs": [],
+      "window": [
+        1100,
+        680
+      ],
+      "dpr": 1.25,
+      "mica_readback": 2,
+      "printwindow_ok": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "shot_home": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-home-2044.png",
+        "colors": 4329,
+        "size": [
+          1377,
+          889
+        ]
+      },
+      "shot_theme": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-theme-2044.png",
+        "colors": 2365,
+        "size": [
+          1377,
+          889
+        ]
+      },
+      "shot_home_light": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-home-light-2044.png",
+        "colors": 1015,
+        "size": [
+          1377,
+          889
+        ]
+      },
+      "shot_theme_light": {
+        "path": "D:\\Project_File\\语音朗读工具\\OCR模块化项目\\prototype\\qml_win11\\_shot-theme-light-2044.png",
+        "colors": 629,
+        "size": [
+          1377,
+          889
+        ]
+      },
+      "qml_line_count": 1622
+    }
+  ],
+  "median": {
+    "process_start_ms": 349.6,
+    "engine_load_ms": 691.7,
+    "first_frame_ms": 1048.7,
+    "gui_ws_mb": 193.5,
+    "gui_commit_mb": 143.9,
+    "child_proc_count": 0,
+    "mica_readback": 2,
+    "qml_line_count": 1622
+  },
+  "errors": []
+}

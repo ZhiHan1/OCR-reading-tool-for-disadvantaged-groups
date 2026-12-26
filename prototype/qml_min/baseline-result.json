@@ -1,0 +1,21 @@
+{
+  "ok": true,
+  "shot_size": [
+    1377,
+    889
+  ],
+  "rows": [
+    {
+      "name": "python.exe",
+      "ws_mb": 407.2,
+      "commit_mb": 454.2
+    },
+    {
+      "name": "QtWebEngineProcess.exe",
+      "ws_mb": 87.0,
+      "commit_mb": 27.0
+    }
+  ],
+  "total_ws_mb": 494.2,
+  "total_commit_mb": 481.2
+}

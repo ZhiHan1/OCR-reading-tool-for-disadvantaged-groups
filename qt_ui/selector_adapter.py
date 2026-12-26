@@ -31,6 +31,7 @@ class _SelectorBridge(QObject):
         super().__init__(parent)
         self._selector_factory = selector_factory
         self._result = None
+        self._image = None
         self._done = threading.Event()
         self._do_select.connect(self._run_select)
 
@@ -39,9 +40,13 @@ class _SelectorBridge(QObject):
         try:
             selector = self._selector_factory()
             self._result = selector.select()
+            # 框选期间抓好的原图（KB-SEL-007），可能为 None（实现不支持时）
+            take = getattr(selector, 'take_capture', None)
+            self._image = take() if callable(take) else None
         except Exception as e:
             print(f"[选区] 框选失败: {e}")
             self._result = None
+            self._image = None
         finally:
             self._done.set()
 
@@ -57,6 +62,9 @@ class QtSelectorAdapter:
         """
         self._selector_factory = selector_factory
         self._bridge = _SelectorBridge(selector_factory)
+        # 最近一次框选期间抓到的原图（PIL.Image 或 None）。
+        # 由 ScreenshotService.capture_and_select() 通过 take_capture() 取走。
+        self._last_image = None
 
     def select(self) -> Optional[Tuple[int, int, int, int]]:
         """框选屏幕区域，返回 (x, y, w, h) 或 None。
@@ -67,14 +75,30 @@ class QtSelectorAdapter:
         if threading.current_thread() is threading.main_thread():
             try:
                 selector = self._selector_factory()
-                return selector.select()
+                result = selector.select()
+                take = getattr(selector, 'take_capture', None)
+                self._last_image = take() if callable(take) else None
+                return result
             except Exception as e:
                 print(f"[选区] 框选失败: {e}")
+                self._last_image = None
                 return None
 
         # 后台线程：调度到主线程，阻塞等待结果
         self._bridge._result = None
+        self._bridge._image = None
         self._bridge._done.clear()
         self._bridge._do_select.emit()
         self._bridge._done.wait()  # 阻塞直到用户框选完成
+        self._last_image = self._bridge._image
         return self._bridge._result
+
+    def take_capture(self):
+        """取走最近一次框选期间抓到的原图（PIL.Image），之后返回 None。
+
+        这是「看到什么就识别什么」的关键（KB-SEL-007）：
+        调用方应优先用它，而不是松手后重新截屏。
+        """
+        image = self._last_image
+        self._last_image = None
+        return image

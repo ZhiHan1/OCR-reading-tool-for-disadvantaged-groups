@@ -7,9 +7,11 @@
 - 状态栏、结果回调、状态变化通知
 - 扫描间隔按配置热更新（每 10 轮重读一次配置）
 
-三者的差异只在两处，由子类用钩子覆盖：
+三者的差异只在三处，由子类用钩子覆盖：
 
-- ``_on_text(text)``      ：拿到一帧 OCR 文字后怎么处理（默认按历史记录只朗读新增部分）
+- ``_on_text(text)``      ：拿到一帧 OCR 文字后怎么处理。**三个子类各自实现**，
+  基类不提供默认实现（曾有一份按历史记录朗读的默认实现，但没有任何子类
+  调用 ``super()``，属于死代码，见 KB-PERF-044 X 项）
 - ``_prepare_start()``    ：每次启动线程前的额外准备（如清空历史）
 - ``_on_region_selected()`` / ``_on_region_cleared()`` ：区域变化后的清理
 
@@ -128,6 +130,12 @@ class ScanModeController(BaseController):
     def _wait_for_thread_stop(self, timeout: float = 2.0) -> bool:
         """等待工作线程结束（仅供用户主动操作时调用）
 
+        **超时取值有依据**（KB-PERF-036）：扫描线程在循环里检查 stop_event，
+        所以真正要等的是「当前这一帧 OCR 跑完」。实测单帧：
+        CPU 19~101 ms、CUDA 19~48 ms（`tools/bench_ocr_device.py`）。
+        1.5 s 相当于 15~75 倍余量，纯属白等；0.5 s 仍有 5~25 倍余量，
+        而超过 0.5 s 还没停的线程基本都是真卡住了，再等也不会自己好。
+
         Returns:
             bool: True=线程已停止，False=超时
         """
@@ -159,6 +167,7 @@ class ScanModeController(BaseController):
 
         # 上一帧的画面指纹：画面没变就跳过 OCR（省掉绝大部分 CPU）
         last_signature = None
+        last_text = ""
         loop_count = 0
 
         while not stop_event.is_set():
@@ -176,12 +185,18 @@ class ScanModeController(BaseController):
                     if skip_unchanged:
                         signature = frame_signature(image)
                         if not frame_changed(signature, last_signature):
+                            # 画面没变：不重跑 OCR，但继续把上次结果喂给控制器，
+                            # 让「连续 stable_frames 帧确认」在静态文字上也能完成。
+                            if last_text:
+                                self._on_text(last_text)
                             continue
                         last_signature = signature
 
-                    text = self.ocr.recognize(image)
-                    if text:
-                        self._on_text(text)
+                    text = self.ocr.recognize(image) or ""
+                    last_text = text
+                    # 空结果也要通知控制器：字幕消失时必须清空候选状态，
+                    # 否则同一句再次出现会被当成「已朗读」而不再处理。
+                    self._on_text(text)
             except Exception as e:
                 logger.warning("[%s] 扫描失败: %s", self.LABEL, e)
             finally:
@@ -226,26 +241,11 @@ class ScanModeController(BaseController):
             return self.DEFAULT_STABLE_FRAMES
         return max(1, min(10, frames))
 
-    def _on_text(self, text: str):
-        """处理一帧识别结果
-
-        默认实现（漫画 / 游戏）：借助历史记录只朗读新增的文字部分。
-        功能3 覆盖为基于去重服务的实现。
-        """
-        new_part = self.history.find_new_content(text)
-        if not new_part:
-            return
-
-        self.history.add(text)
-        print(f"[{self.LABEL}] {self.history.get_history_summary()}")
-
-        # 线程安全由主窗口的结果回调保证
-        # 返回 True 表示翻译已接管，此时不再朗读原文（避免原文 + 译文都读）
-        if self._show_result(new_part):
-            return
-        self.tts.speak(new_part)
-
     # ===== 钩子（子类按需覆盖）=====
+    #
+    # `_on_text(text)` 是**必须**由子类实现的钩子：基类已无默认实现
+    # （KB-PERF-044 X 项）。若将来某个子类忘了实现，`_start_worker` 里的
+    # 调用会抛 AttributeError，比悄悄走错默认逻辑更容易发现。
 
     def _prepare_start(self):
         """启动线程前的额外准备"""
@@ -269,7 +269,7 @@ class ScanModeController(BaseController):
         if was_running:
             print(f"[{self.LABEL}] 停止当前扫描...")
             self.stop()
-            self._wait_for_thread_stop(timeout=1.5)
+            self._wait_for_thread_stop(timeout=0.5)
 
         self.is_selecting = True
         try:
@@ -311,7 +311,7 @@ class ScanModeController(BaseController):
         if was_running:
             print(f"[{self.LABEL}] 停止当前扫描...")
             self.stop()
-            self._wait_for_thread_stop(timeout=1.5)
+            self._wait_for_thread_stop(timeout=0.5)
         else:
             # 未运行时 stop() 不会通知，这里补一次以刷新按钮
             self._notify_state_changed(False)

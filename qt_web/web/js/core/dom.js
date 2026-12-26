@@ -34,23 +34,28 @@
     return node;
   };
 
-  /* 绑定一组：A.bind(root, "[data-x]", "click", fn) */
-  A.bind = function (root, sel, ev, fn) {
-    A.qsa(sel, root).forEach(function (n) {
-      n.addEventListener(ev, fn);
-    });
-  };
+  /* 带作用域的监听（KB-PERF-024）。
+     `A.on` 只是裸 addEventListener，**注册不到页面作用域里**，
+     所以挂在 window / document 上的监听（例如语音页的 blur、
+     visibilitychange）在切页后永远留着，闭包还扣着整页 DOM ——
+     每进一次页面就泄漏一份，而且一次 blur 会触发多次 stopRec。
 
-  /* 安全的 setTimeout 包装：页面切走后回调不再操作已销毁的节点 */
-  A.defer = function (fn, ms) {
-    return setTimeout(fn, ms || 0);
-  };
-
-  /* 生成唯一 id */
-  let _uid = 0;
-  A.uid = function (prefix) {
-    _uid += 1;
-    return (prefix || "id") + "-" + _uid;
+     `A.onScoped` 在登记监听的同时把 removeEventListener 压进
+     当前页面作用域，切页时由 bridge 的作用域统一释放。 */
+  A.onScoped = function (node, ev, fn, options) {
+    if (!node) return node;
+    node.addEventListener(ev, fn, options);
+    const off = function () {
+      try {
+        node.removeEventListener(ev, fn, options);
+      } catch (e) {
+        /* 节点已销毁时忽略 */
+      }
+    };
+    if (A.bridge && typeof A.bridge.registerCleanup === "function") {
+      A.bridge.registerCleanup(off);
+    }
+    return node;
   };
 
   /* 数值格式化 */

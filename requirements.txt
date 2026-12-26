@@ -22,6 +22,7 @@ sounddevice>=0.4.6
 # funasr：阿里达摩院本地语音识别（SenseVoice / Paraformer 模型）
 # 首次识别时才下载模型，体积较大，可选安装
 funasr>=1.0.0
+# sherpa-onnx锛欙紙SenseVoice 鏈湴 ONNX 璇嗗埆锛屼笉渚濊禆 torch锛塡nsherpa-onnx==1.13.8
 
 # 本地 GGUF 翻译模型（HY-MT1.5）依赖，较大，可选安装
 # 若仅使用在线翻译/OPUS-MT 后端，可注释掉以下两行

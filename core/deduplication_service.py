@@ -62,6 +62,15 @@ class DeduplicationService:
         # 使用SequenceMatcher计算精确相似度
         return SequenceMatcher(None, text1, text2).ratio()
 
+    def similarity(self, text1: str, text2: str) -> float:
+        """两个文本的相似度（0~1）。
+
+        扫描模式用它判断相邻帧的 OCR 结果是否仍是同一句字幕：
+        视频背景变化常让识别结果多/少一个空格、标点或漏掉一个词，
+        要求逐字完全一致会导致候选永远攒不满确认帧。
+        """
+        return self._calculate_similarity(text1, text2)
+
     def _is_valid_text(self, text: str) -> bool:
         """
         检查是否是有效的文本（过滤掉误识别的符号、单字母等）
@@ -95,20 +104,16 @@ class DeduplicationService:
 
         return True
 
-    def _fast_clean_text(self, text: str) -> str:
-        """
-        快速清理文本中的标点和空格
-        优化: 使用字符串转换替代多次strip调用
+    # 标点/空白清理表放在类上，只建一次（KB-PERF-039）。
+    # 原来在 `_fast_clean_text` 里每次调用都 `str.maketrans(...)` 重建一遍，
+    # 而 `should_skip` 一次要调它**两次**（当前文本 + 上一次文本），
+    # 扫描类模式每帧都走这条路，纯属重复构造。
+    _FAST_CLEAN_TABLE = str.maketrans('', '', '!！?？。,.，、 \t\n')
 
-        Args:
-            text: 待清理的文本
-
-        Returns:
-            清理后的文本
-        """
-        # 使用translate方法一次性移除多个字符（比多次replace快）
-        translation_table = str.maketrans('', '', '!！?？。,.，、 \t\n')
-        return text.translate(translation_table)
+    @staticmethod
+    def _fast_clean_text(text: str) -> str:
+        """快速清理文本中的标点和空格（复用类级转换表）。"""
+        return text.translate(DeduplicationService._FAST_CLEAN_TABLE)
 
     def should_skip(self, text: str) -> bool:
         """

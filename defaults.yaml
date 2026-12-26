@@ -1,4 +1,4 @@
-# ??????????????????????? config.yaml?
+# 默认配置：程序首次运行时复制为 config.yaml
 hotkeys:
   func1_trigger: f7
   func2_select: f9
@@ -16,7 +16,7 @@ tts:
   cache_max: 128
   func1_queue_mode: false
   func2_queue_mode: true
-  test_text: ????????????????????
+  test_text: 你好，这是语音测试，今天的天气非常不错。
 recognition:
   func1_copy: false
   func2_copy: false
@@ -65,8 +65,16 @@ asr:
   # 语音子进程闲置多少秒后退出（释放约 2GB）。0 = 常驻不退出。
   # 退出后下次识别需重新加载模型，实测约 11~14 秒。
   idle_exit_seconds: 300
+  # 闲置多少秒后「卸载模型但保留进程」（暖进程档）。0 = 不卸载。
+  # 实测：常驻 338MB/0.02s、暖进程 60MB/1.27s、退出进程 0MB/2.00s。
+  idle_release_seconds: 60
   # 麦克风设备名（sounddevice 的 name 字符串）；留空 = 跟随系统默认输入设备。
   device_name: ''
+  backend_engine: sensevoice
+  sensevoice_path: ''
+  sensevoice_language: auto
+  sensevoice_itn: true
+  sensevoice_threads: 2
   # 热词是用户数据，没有前端编辑入口；恢复默认/导入配置时会保留当前词表。
   hotwords: []
   hotword_threshold: 0.8
@@ -76,6 +84,10 @@ translation:
   target_lang: zh
   # 翻译模型闲置多少秒后卸载（GGUF 约 1.4GB）。0 = 不自动卸载。
   idle_unload_seconds: 60
+  # 实时字幕允许的最大滞后秒数（功能3）。0 = 宁可滞后也要全部朗读。
+  # 同时管住两段队列：翻译队列与朗读队列（KB-TR-010）。
+  # 依据实测：翻译 0.27~5.0s、朗读 1.0~20s，而字幕最快 0.8s 一句。
+  max_lag_seconds: 6.0
   func1_enabled: false
   func2_enabled: false
   func3_enabled: false

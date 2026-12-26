@@ -196,6 +196,188 @@
     );
   }
 
+  /* ---------- 说明图标（自绘 tooltip 触发器） ----------
+     真实可聚焦按钮：鼠标悬停 400ms 显示、键盘聚焦立即显示；Esc 关闭。
+     label 用于 aria-label（缺省用 text 或「说明」）。 */
+  function info(text, label, o) {
+    o = o || {};
+    const aria = label || text || "说明";
+    return (
+      '<button type="button" class="info-btn"' +
+      (o.id ? ' id="' + esc(o.id) + '"' : "") +
+      ' data-tip="' + esc(text == null ? "" : text) + '"' +
+      ' aria-label="' + esc(aria) + '">ⓘ</button>'
+    );
+  }
+
+  /* ---------- 自绘 tooltip 机制（WCAG 1.4.13） ----------
+     - 事件委托只挂 document（一次性、幂等）：router/modal 会整块替换 innerHTML；
+     - 浮层 #tip-pop 懒创建并挂在 document.body，z-index 高于弹窗(200)与 toast(9999)；
+     - 指针可移入浮层不消失（pointer-events:auto + mouseenter 保持）；
+     - 不自动消失，Esc / 点击 / 滚动 / 切页时隐藏；focus 立即显示。 */
+  const TIP_DELAY_MS = 400;
+  const TIP_LEAVE_MS = 140;
+  let tipsBound = false;
+  let tipTimer = null;
+  let tipHideTimer = null;
+
+  function reduceMotion() {
+    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function clearTipTimer() {
+    if (tipTimer !== null) {
+      clearTimeout(tipTimer);
+      tipTimer = null;
+    }
+  }
+
+  function clearHideTimer() {
+    if (tipHideTimer !== null) {
+      clearTimeout(tipHideTimer);
+      tipHideTimer = null;
+    }
+  }
+
+  /* 清掉旧触发元素上的 aria-describedby，不长期持有 DOM 节点引用
+     （router / modal 会整块替换 innerHTML，缓存节点会指向已脱离的旧 DOM）。 */
+  function clearDescribed() {
+    const old = document.querySelectorAll('[aria-describedby="tip-pop"]');
+    for (let i = 0; i < old.length; i++) old[i].removeAttribute("aria-describedby");
+  }
+
+  /* 浮层懒创建：首次显示时才建并挂到 document.body，切页重建页面时不会丢。 */
+  function tipPop() {
+    let pop = document.getElementById("tip-pop");
+    if (pop) return pop;
+    pop = document.createElement("div");
+    pop.id = "tip-pop";
+    pop.setAttribute("role", "tooltip");
+    pop.hidden = true;
+    /* 指针移入浮层时保持显示，移出才隐藏（WCAG 1.4.13 hoverable） */
+    pop.addEventListener("mouseenter", function () {
+      clearHideTimer();
+    });
+    pop.addEventListener("mouseleave", function () {
+      clearHideTimer();
+      hideTip();
+    });
+    document.body.appendChild(pop);
+    return pop;
+  }
+
+  function hideTip() {
+    clearTipTimer();
+    clearHideTimer();
+    clearDescribed();
+    const pop = document.getElementById("tip-pop");
+    if (pop) {
+      pop.classList.remove("show");
+      pop.hidden = true;
+    }
+  }
+
+  function placeTip(pop, el) {
+    const r = el.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const margin = 8;
+    const gap = 8;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    let left = r.left + (r.width - pr.width) / 2;
+    left = Math.max(margin, Math.min(left, vw - pr.width - margin));
+    let top = r.bottom + gap;
+    if (top + pr.height > vh - margin && r.top - pr.height - gap >= margin) {
+      top = r.top - pr.height - gap;
+    }
+    if (top < margin) top = margin;
+    pop.style.left = Math.round(left) + "px";
+    pop.style.top = Math.round(top) + "px";
+  }
+
+  function showTip(el) {
+    if (!el || !el.isConnected) return;
+    const text = el.dataset.tip;
+    if (!text) return;
+    clearTipTimer();
+    clearHideTimer();
+    const pop = tipPop();
+    clearDescribed();
+    pop.textContent = text;
+    pop.hidden = false;
+    pop.classList.remove("show");
+    el.setAttribute("aria-describedby", "tip-pop");
+    placeTip(pop, el);
+    if (reduceMotion()) {
+      pop.classList.add("show");
+    } else {
+      requestAnimationFrame(function () {
+        if (!pop.hidden) pop.classList.add("show");
+      });
+    }
+  }
+
+  function scheduleTip(el) {
+    clearTipTimer();
+    tipTimer = setTimeout(function () {
+      tipTimer = null;
+      showTip(el);
+    }, TIP_DELAY_MS);
+  }
+
+  function bindTips() {
+    if (tipsBound) return;
+    tipsBound = true;
+
+    document.addEventListener("mouseover", function (e) {
+      const el = e.target && e.target.closest ? e.target.closest("[data-tip]") : null;
+      if (!el) return;
+      if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+      clearHideTimer();
+      const pop = document.getElementById("tip-pop");
+      if (pop && !pop.hidden && el.getAttribute("aria-describedby") === "tip-pop") return;
+      scheduleTip(el);
+    });
+    document.addEventListener("mouseout", function (e) {
+      const el = e.target && e.target.closest ? e.target.closest("[data-tip]") : null;
+      if (!el) return;
+      const pop = document.getElementById("tip-pop");
+      if (e.relatedTarget && (el.contains(e.relatedTarget) || (pop && pop.contains(e.relatedTarget)))) return;
+      clearTipTimer();
+      clearHideTimer();
+      tipHideTimer = setTimeout(function () {
+        tipHideTimer = null;
+        hideTip();
+      }, TIP_LEAVE_MS);
+    });
+    document.addEventListener("focusin", function (e) {
+      const el = e.target && e.target.closest ? e.target.closest("[data-tip]") : null;
+      if (!el) return;
+      clearTipTimer();
+      showTip(el);
+    });
+    document.addEventListener("focusout", function (e) {
+      const el = e.target && e.target.closest ? e.target.closest("[data-tip]") : null;
+      if (!el) return;
+      if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+      hideTip();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") hideTip();
+    });
+    document.addEventListener("scroll", function () {
+      hideTip();
+    }, true);
+    document.addEventListener("click", function () {
+      hideTip();
+    });
+    if (A.bridge && A.bridge.on) {
+      A.bridge.on("page-changed", function () {
+        hideTip();
+      });
+    }
+  }
+
   /* 第二个参数两种写法都支持：
      - 字符串：直接当 style（历史写法，保持兼容）
      - 对象：{ id, style, cls } —— 需要后续用 A.qs("#xxx") 改文字的提示必须给 id，
@@ -231,10 +413,57 @@
 
   /* ---------- 语言下拉 ---------- */
   const LANGS = ["自动检测", "英语", "中文", "日语", "韩语", "法语", "德语", "西班牙语", "俄语"];
+
+  /* 显示名 → 语言代码（与后端 core/language_utils.py 的 LANG_NAMES 一致）。
+     **单一来源**（KB-PERF-030）：这张表原来在 translate.js（`CODES`）和
+     settings.js（`LANG_CODES`）各抄一份，两处都得跟着后端一起改，
+     漏改一处就会出现「设置页能选、翻译页不认」这类漂移。
+     现在放在 LANGS 旁边——显示名列表与代码映射同源，改一处即可。 */
+  const LANG_CODES = {
+    自动检测: "auto",
+    英语: "en",
+    中文: "zh",
+    日语: "ja",
+    韩语: "ko",
+    法语: "fr",
+    德语: "de",
+    西班牙语: "es",
+    俄语: "ru",
+  };
+
+  /** 语言代码 → 显示名（未知代码回退「自动检测」）。 */
+  function langName(code) {
+    const hit = Object.keys(LANG_CODES).filter(function (k) {
+      return LANG_CODES[k] === code;
+    });
+    return hit.length ? hit[0] : "自动检测";
+  }
+
+  /** 显示名 → 语言代码（未知回退 auto）。 */
+  function langCode(name) {
+    return LANG_CODES[name] || "auto";
+  }
+
   function langOptions(selected) {
     return LANGS.map(function (l) {
       return '<option' + (l === selected ? " selected" : "") + ">" + esc(l) + "</option>";
     }).join("");
+  }
+
+  /* 状态文字的统一上色（KB-PERF-030）。
+     `kind` 取值：ok / err / 其他（不上色）。
+     原来 translate.js 与 tts.js 各写了一份**逐字相同**的 setStatus，
+     settings.js 还有多处内联 `style.color = "var(--ink-green)"`。 */
+  const STATUS_COLORS = {
+    ok: "var(--ink-green)",
+    err: "var(--ink-rose)",
+  };
+
+  /** 给状态元素设文字并按 kind 上色；el 为空时静默返回。 */
+  function paintStatus(el, text, kind) {
+    if (!el) return;
+    el.textContent = text == null ? "" : String(text);
+    el.style.color = STATUS_COLORS[kind] || "";
   }
 
   /* ---------- 通用行为绑定 ---------- */
@@ -305,9 +534,16 @@
     badge: badge,
     funcCard: funcCard,
     subsec: subsec,
+    info: info,
+    bindTips: bindTips,
     hintInline: hintInline,
     actionRow: actionRow,
     langOptions: langOptions,
+    LANG_CODES: LANG_CODES,
+    langName: langName,
+    langCode: langCode,
+    paintStatus: paintStatus,
+    STATUS_COLORS: STATUS_COLORS,
     LANGS: LANGS,
     bindCommon: bindCommon,
   };

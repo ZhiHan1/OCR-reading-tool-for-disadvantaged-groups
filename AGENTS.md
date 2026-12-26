@@ -17,14 +17,15 @@ Windows 桌面应用，Python 3.14 + PySide6（QWebEngineView + QWebChannel）+ 
 
 ## 硬性约束
 
-1. **分层纪律**：`core/` 与 `controllers/` 不感知界面；界面适配只允许放在 `qt_web/`。
+1. **分层纪律**：`core/` 与 `controllers/` 不感知界面；界面适配只允许放在 `qt_web/`（Web UI）
+   与 `qt_qml/`（QML UI）。
    改动优先落在 GUI 层，`core/` 只做最小兼容修改，不重构。
 2. **编码**：所有文本文件 UTF-8 **无 BOM**；仓库内统一 LF（`.gitattributes` 管理）。
 3. **写入方式**：用 Python 字节级写文件（读 bytes → utf-8 解码 → 替换 → 无 BOM 写回）。
    禁止用 PowerShell `Set-Content` / 默认编码重写源文件——历史上已损坏过 `index.html`。
 4. **路径**：优先相对路径（相对项目根目录）。绝对路径含中文时极易在编码/转义环节出错。
 5. **前端版本号**：改任何 JS/CSS 后，`qt_web/web/index.html` 里 **24 处** `?v=` 一起 bump，
-   否则 QWebEngine 继续用缓存。当前 `?v=20261105c`。
+   否则 QWebEngine 继续用缓存。当前 `?v=20261118g`。
 6. **验证**：修 Bug 必须补守门测试并做**反向验证**（回退修复后测试要失败）。
    动画类问题要采样「起始 / 中间 / 结束」三帧，只看结束状态会漏掉闪帧。
 
@@ -59,10 +60,12 @@ Windows 桌面应用，Python 3.14 + PySide6（QWebEngineView + QWebChannel）+ 
 ## 常用命令
 
 ```powershell
-py -3.14 web_entry.py                            # 启动开发版
+py -3.14 web_entry.py                            # 启动开发版（Web）
+py -3.14 -m qt_qml.main                         # 启动开发版（QML）
 py -3.14 -m unittest discover -s tests -v        # 单元测试
 py -3.14 tools\smoke_gui.py                      # GUI 冒烟
-py -3.14 build_web.py                            # 打包 + 25 项自检
+py -3.14 build_web.py                            # Web 打包 + 25 项自检
+py -3.14 build_web.py --ui qml                   # QML 打包 + 自检（或 .\build_qml.ps1）
 git status --short                               # 提交前必看
 ```
 

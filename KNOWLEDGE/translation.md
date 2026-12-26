@@ -408,3 +408,121 @@ else:
 llama-cpp-python 无官方 CUDA wheel、本机为纯 CPU 版。
 2026-11-15 补 §9（KB-TR-007）失效模型记录清理。
 2026-11-15 补 §10（KB-TR-008）打包版翻译失效的两条成因、§11（KB-TR-009）模型操作区调整。
+
+
+## 12. 实时字幕的滞后上界（KB-TR-010）
+
+**现象**（2026-12-22 用户反馈）：改成 FIFO 顺序翻译后，实时扫描「很容易在翻译时卡住，
+很多内容没朗读」；并补充「短语句对话很快，第一句还没翻译完，后面两句就上来了」。
+
+**实测成本**（本机真实 GGUF + 真实 SAPI，`tts.rate=6`，见 `probe_rates.py` /
+`probe_tts_short.py`）：
+
+| 内容 | 翻译 | 朗读 | 单句总占用 |
+| --- | --- | --- | --- |
+| 短句 5 字符 | 0.27~0.35 s | 1.02 s（每句固定开销约 0.36 s） | 约 1.3 s |
+| 长句 59 字符 | 1.09~1.14 s | 2.42~3.24 s | 约 4.0 s |
+| 整段 373 字符（5 句） | 4.99 s | 约 20 s | 约 25 s |
+
+字幕到达节奏由 `ocr.func3.scan_interval: 0.4` × `stable_frames: 2` 决定，
+**最快 0.8 s 一句**；快对话实测可到 0.4~0.8 s 一句。超载比分别为约 1.6× / 5× / 30×。
+
+**根因链**：
+
+1. 处理速度结构性低于字幕速度——不是性能优化能补上的差额。
+2. 旧版 `auto_translate_if_enabled()` 在队列为空时调 `tts.stop_current()`，每来一句
+   新字幕就掐断上一句。副作用是**滞后被钳在 1 句以内**，但代价是截断 + 漏内容。
+3. 改成 FIFO 后这个钳制点被删除，却**没有任何新的上界**：`request_queue` /
+   `result_queue` 都无界，译文进 TTS 前不看时间戳 → 滞后单调增长（「卡住」）。
+4. **滞后主要在播放端，不在翻译端**。`probe_bound2.py`（真实 GGUF + SAPI，6 句长
+   字幕按 0.8 s 一句到达）实测：翻译侧滞后最大 2.3~3.2 s，但 6 句朗读需要约 17 s ——
+   只钳翻译队列等于没修。
+5. TTS 队列 `_SentenceQueue(maxsize=50)` 满了**静默丢最旧** → 长时间过载后开始
+   「有些句子没读」。
+6. 停止扫描既不清翻译队列也不停朗读（`do_toggle_scan` 停止分支原无
+   `stop_current`）→ 停下后还在念几十秒前的字幕。
+
+**已排除的方案：合并翻译**。实测 2 句合并 0.58 s vs 逐句 0.69 s（略好）、
+3 句 1.07 s vs 1.04 s、6 句 2.37 s vs 2.08 s（更差）。每句固定开销只有约 0.28 s，
+输出 token 才是主要成本，所以「积压后批量翻译」不是解法。
+
+**修法**（用户 2026-12-22 选定「有界滞后，丢过期」）：一条预算
+`translation.max_lag_seconds`（默认 6.0）同时管住两段队列。
+
+- 两段都带 `enqueued_at`（`time.monotonic()`），取任务时判定是否过期。
+- **翻译队列**（`controllers/translation_manager.py::_stale_age`）：模式属于
+  `STALE_DROP_MODES = ("func3",)` + 队列里已有更新请求 + 超过预算，三条齐了才丢。
+- **播放队列**（`core/tts.py::TTSManager._is_stale`）：`add(..., realtime=True)` +
+  队列里还有更新的一句 + 超过预算，三条齐了才跳。
+- 「后面还有更新的内容在等」这一条是**关键保护**：只剩这一句时（静态文档、最后一句
+  字幕）再慢也必须读完，否则整段文字被拦腰截断——那正是上一轮「内容没朗读」的翻版。
+- 漫画 / 游戏是顺序阅读的正文，漏一句就是丢内容：调用方不传 `realtime`，默认永不丢弃。
+  调用点统一用 `mode in STALE_DROP_MODES` 判定，策略只有一处定义。
+- `max_lag_seconds: 0` = 宁可滞后也全读（用户可选策略）。
+- `reset_auto(mode)`：停止扫描 / 清区域时清该模式的自动请求与待播结果，并忘掉
+  连续重复记录；**手动翻译与其它模式不受影响**。`qt_web/api.py` 的
+  `do_toggle_scan` 停止分支与 `do_clear_scan` 调用它并 `stop_current()`。
+
+**实测对照**（`probe_bound2.py`，2026-12-22，真实 GGUF + 真实 SAPI）：
+
+| 策略 | 播放侧跳过 | 开口 | 播放侧最大等待 |
+| --- | --- | --- | --- |
+| `max_lag=6`（新默认） | 1 / 6 | 5 / 6 | **5.37 s**（≤ 预算） |
+| `max_lag=0`（全读） | 0 / 6 | 6 / 6 | 8.41 s（越积越远） |
+
+两种策略下「最后一句」都开口了——最新内容永不丢这一条在真实链路上成立。
+
+**守门测试**：`tests/test_func3_scan_stability.py` 的
+`TranslationLagBoundTest`（6 项，翻译侧）与 `TTSRealtimeLagBoundTest`（4 项，播放侧）。
+反向验证共 21 项（⑭~㉑ 为本次新增），含「取消 no-newer 保护」「把漫画/游戏纳入丢弃」
+「取消播放端跳过」三组关键反转。
+
+**事故复盘（2026-12-23）**：`STALE_DROP_MODES` 最初写成 `TranslationManager` 的
+**类属性**，而 `qt_web/main.py`、`qt_ui/bridge.py` 是用
+`from controllers.translation_manager import STALE_DROP_MODES` 导入的 →
+`_drain_translations()` 每轮都抛 `ImportError`，且异常发生在 `drain_results()`
+**之后**，这一轮取出的结果（含手动翻译）全部丢失，界面一直停在「翻译中」。
+
+三条结论，已写进代码与测试：
+
+1. 跨层共享的常量一律**模块级**定义（`TranslationManager` 内部直接引用模块常量）。
+2. UI 层的这类导入放**模块顶部**：导入时立刻暴露，而不是每帧轮询时才炸。
+3. `_drain_translations()` 逐条 `try/except` 投递（`_deliver_translation`）：
+   结果已经从队列取出，单条失败不能连累其余。
+
+守门测试：`TranslationDeliveryTest`（6 项）。反向验证 ㉒（把常量收回类里）与
+㉓（去掉逐条保护）都会让测试失败。本次事故合计反向验证 23 项。
+
+## 13. 翻译结果的结构化（KB-PERF-044 A）
+
+**旧约定的问题**：`drain_results()` 返回 `List[Tuple[str, str]]`，手动翻译失败时
+`_report_manual_failure()` 往队列里塞 `("", mode)`。调用方唯一能用的判据是
+「文本为空」，而空串本身也可以是合法的空译文——失败与空结果挤在同一个字段里，
+界面要等下次改前端时才知道为什么「正在翻译…」停不下来。
+
+**现在**：`controllers/translation_manager.py:27` 的 `TranslationResult(NamedTuple)`：
+
+```python
+class TranslationResult(NamedTuple):
+    text: str
+    mode: str
+    ok: bool = True
+    error: str = ""
+```
+
+- `_translate_and_queue` 成功分支入队 `TranslationResult(result, mode, ok=True)`；
+- `_report_manual_failure(mode, error="")` 入队 `ok=False` + 可显示的失败原因；
+- 自动翻译失败**不入队**（同一帧反复失败会刷屏），所以 `ok=False` 实际只来自手动翻译；
+- `reset_auto` 的下标写法 `result[1]` 同步改成 `result.mode`。
+
+**对外无需改动**：`qt_web/api.py:1406` `push_translate_result(text, error="")` 输出的
+`{"type": "translate-result", "ok": bool(text), "text", "error"}` 字段不变，
+`qt_web/web/js/pages/translate.js:104-110` 已在读 `msg.ok/text/error`，前端也没改。
+`ok=bool(text)` 与 `outcome.ok` 在本链路上等价：`_translate_and_queue` 只在
+`if result:` 为真时入队成功结果，失败一律空文本。
+
+**守门测试**：`TranslationManagerTest.test_manual_failure_is_explicit_not_inferred_from_empty_text`、
+`test_successful_translation_is_marked_ok`，以及 `TranslationDeliveryTest` 的
+`test_manual_failure_reaches_the_page_with_the_reason`、
+`test_failed_auto_result_is_not_spoken`。反向验证：把失败重新塞回 `("", mode)` 占位，
+前两条必须变红。

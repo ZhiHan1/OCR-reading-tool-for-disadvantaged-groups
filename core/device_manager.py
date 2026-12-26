@@ -275,6 +275,26 @@ def list_selectable_devices(force: bool = False) -> List[Dict]:
     return devices
 
 
+def cached_selectable_devices() -> Optional[List[Dict]]:
+    """**不触发探测**地取已缓存的设备列表；尚未探测过时返回 None（KB-PERF-031）。
+
+    **为什么需要**：`probe_devices()` 首次调用要 332 ms（干净进程实测：
+    `import onnxruntime` 245 ms + `nvidia-smi` 55 ms + 解析开销），
+    ~~~~~~~~~~~~
+    而它被状态快照 `_build_state()` 调用，跑在 Qt 主线程上——
+    首次打开设置页会卡约 0.33 秒。
+
+    界面侧应当用这个函数拿「有就返回、没有就回退 CPU」，
+    真正的探测放到后台线程预热，完成后推事件刷新下拉框。
+    """
+    cache = _probe_cache
+    if cache is None:
+        return None
+    devices = [cache["cpu"]]
+    devices.extend(cache["gpus"])
+    return devices
+
+
 def find_device(device_id: str, force: bool = False) -> Optional[Dict]:
     """按设备标识查找设备；找不到（例如拔了显卡）时返回 None"""
     if not device_id:

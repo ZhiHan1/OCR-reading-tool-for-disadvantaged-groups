@@ -1,6 +1,7 @@
 # 后端接口（API）
 
-> 域编号：`KB-API-*`。位置：`qt_web/api.py`（约 1100 行，前端唯一后端入口）。
+> 域编号：`KB-API-*`。位置：`qt_web/api.py`（QWebChannel 适配 + 54 个转发薄壳）
+> 与 `controllers/app_actions.py`（54 个动作实现 + `snapshot()` 状态快照）。
 
 ## 1. 为什么全部集中在一个类
 
@@ -8,6 +9,12 @@
 `WebApi` 上的方法，既省掉多对象注册的复杂度，也让 `_build_state()`
 可以一次性拿到全部后端状态。代价是这个文件偏大，所以约定：
 **动作方法只做「校验 + 转发」，业务逻辑留在控制器/内核。**
+
+**2026-12-23 P1 起**：54 个动作实现（含原 `_build_state` → `snapshot()`）已搬到
+UI 无关的 `controllers/app_actions.py::AppActions`；`WebApi.do_*` 只是转发薄壳
+（`return self.actions.<action>(p)`）。界面相关操作经 host 协议（`push` / `later` /
+`pick_*` / `write_clipboard` 等）注入，动作层不导入 Qt。新增动作仍须同时登记两处，
+由 `tests/test_actions_parity.py` 用 AST 守门。
 
 ## 2. 唯一入口与分发（KB-API-001）
 
@@ -39,7 +46,7 @@ def _dispatch(self, action, p):
 ### 3.1 状态与主题
 | 动作 | 说明 |
 | --- | --- |
-| `state` | 返回 `_build_state()` 全量快照（app.js 启动时拉一次） |
+| `state` | 返回 `snapshot()` 全量快照（app.js 启动时拉一次） |
 | `set_theme` / `set_frost` | 写 `ui.web_theme` / `ui.web_frost` 并推送 |
 | `clear_result` | 清空结果区 |
 | `stop_speak` | 停止朗读 |
@@ -63,8 +70,29 @@ def _dispatch(self, action, p):
 | --- | --- |
 | `translate` | 手动翻译当前文本，结果走 `push_translate_result` |
 | `speak` | 朗读指定文本（页面内试听用参数，不改全局配置） |
-| `copy_text` | 复制到剪贴板 |
+| `copy_text` | 复制到剪贴板；回读校验（`\r\n`→`\n` 归一化比较），不一致/异常返回 `ok:false`；成功后调 `cursor_input.cancel_pending()` 清掉待发送自动输入与剪贴板恢复计时 |
 | `tts_preview` / `tts_export` | 试听 / 导出音频（导出在独立线程） |
+
+`copy_text` 契约（2026-12-23）：
+
+- 空文本 → `{"ok": false, "error": "没有要复制的内容"}`，不碰剪贴板；
+- `setText` 后用 `\r\n`→`\n` 归一化比较原文与 `clipboard.text()`，不一致返回
+  `{"ok": false, "error": "剪贴板写入失败（可能被其他程序占用）"}`——被占用时
+  `setText` 不一定抛异常；
+- 成功后取 `self.win.cursor_input`（回退 `self.app.cursor_input`；真实窗口里
+  `cursor_input` 挂在 `WebMainWindow`，不是 `AppController`）调无参 `cancel_pending()`：
+  清空尚未发送的自动输入队列、停剪贴板恢复计时、清 `_clipboard_original/_clipboard_sequence`，
+  防止覆盖用户刚复制的内容；取消失败只打日志，不让复制失败。
+
+`speak` 契约（2026-12-23）：
+
+- 走 `tts_service.speak(text, interrupt=True, dedup=False)`——手动试听必须 `dedup=False`，
+  否则同一句 2 秒内重复点会被去重窗静默丢弃（`core/tts_service.py::speak` docstring）；
+- 空文本 → `{"ok": false, "error": "请先输入测试文本"}`；
+- `speak` 抛异常 → `{"ok": false, "error": str(e)}`（前端 `settings.js` 据此 toast「❌ 试听失败」）；
+- 对应修复：`defaults.yaml:19` 的 `tts.test_text` 原为 20 个字面 `?`
+  （`split_sentences` 把 `?` 当分隔符 → 返回空 → 点测试无声），已改回中文默认句；
+  守门测试 `tests/test_defaults_hygiene.py`。
 
 ⚠ **翻译不要调 `TranslationController.translate()`——它已经删了**。
 翻译统一走 `TranslationManager.enqueue_manual(text, source, target)`，
@@ -134,13 +162,13 @@ def _dispatch(self, action, p):
 | 键 | 内容 |
 | --- | --- |
 | `theme` / `frost` | 界面外观 |
-| `enabled` | 五个功能开关（来自 `win._enabled`） |
-| `queueModes` | tts 队列模式（func1/func2） |
+| `enabled` | 五个功能开关（`win._enabled`，由 `qt_web/modes.enabled_map` 从 `ui.<mode>_enabled` 读出） |
+| `queueModes` | tts 队列模式（`qt_web/modes.queue_mode_map`，清单 `controllers/modes.QUEUE_MODES`） |
 | `regions` / `running` | **只统计已构造的控制器**（见下） |
 | `hotkeys` | 六个快捷键文本 |
 | `asr` | backend / local_model / 三个布尔 / input_mode / 两个静音阈值 / **idle_exit_seconds** / **device_name + devices** / models / model_status |
 | `translation` | 源/目标语言 + 五个模式的自动翻译开关 |
-| `tts` | backend / voice_name / edge_voice / rate / volume / pitch / test_text |
+| `tts` | backend / voice_name / edge_voice / rate / volume / pitch / test_text / export_dir / filename_pattern（后两个自 2026-12-23 P3c-2b 起提供，**目前没有写入方**——两套 UI 都把导出目录/文件名当本页临时值，读到的是用户手工写进 `config.yaml` 的值，缺键为空串） |
 | `voices` | `{sapi: [...], edge: [...]}` |
 | `models` | 本地 GGUF（ModelManager）+ 在线服务商 |
 | `recognition` | 功能1/2 的复制与朗读开关 |
@@ -224,3 +252,22 @@ _replace_current(_keep_hotwords(load_defaults(), self.config.data))
 
 `_scan_model_folders()` 由 3 秒定时器驱动，**按当前页面节流**：
 语音页/设置页 3 秒，其它页 30 秒；`NavBridge` 切页时立即触发一次扫描。
+
+---
+
+## 变更记录
+
+- 2026-12-23（KB-PERF-044 D）：§5 的 `enabled` / `queueModes` 两个字段改注来源
+  ——模式清单统一在 `controllers/modes.py`，界面侧字典由
+  `qt_web/modes.py::enabled_map` / `queue_mode_map` 从配置读出；
+  字段名与前端契约不变。
+- 2026-12-23（P2）：§3.3 `copy_text` 补回读校验（失败返回 `ok:false`）与成功后
+  `cancel_pending()` 取消自动输入待发送队列；守门测试 `tests/test_copy_text_api.py`。
+- 2026-12-23（P1）：§3.3 补 `speak` 契约（`dedup=False`、空文本/异常返回 `ok:false`）；
+  `defaults.yaml:19` 的 `tts.test_text` 字面 `?` 已修回中文默认句，守门 `tests/test_defaults_hygiene.py`。
+- 2026-12-23（P1 动作层搬家）：开篇与 §1 注明 54 个动作实现已迁至
+  `controllers/app_actions.py`、`WebApi.do_*` 只剩转发薄壳；§3.1 的 `state` 改注
+  `snapshot()`。守门 `tests/test_actions_parity.py`（动作集合 / 转发 / 分层隔离 / 形状 / 行为抽样）。
+- 2026-12-23（P3c-2b）：§5 `tts` 键补 `export_dir` / `filename_pattern`
+  （`controllers/app_actions.py:1076-1077`，缺键空串，无写入方；守门
+  `tests/test_actions_parity.py::SnapshotShapeTest.test_snapshot_tts_export_fields`）。

@@ -167,5 +167,77 @@ class ResumeHandlingTest(unittest.TestCase):
         self.assertIn('休眠', source)
 
 
+class QmlPowerWiringTest(unittest.TestCase):
+    """P0-1：QML 版也必须接上休眠唤醒（原来只守了老 Web 主窗）。"""
+
+    def _function_code(self, rel, name):
+        source = (ROOT / rel).read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                body = [n for n in node.body
+                        if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+                                and isinstance(n.value.value, str))]
+                return "\n".join(ast.unparse(n) for n in body)
+        return ""
+
+    def test_qml_entry_installs_native_event_filter(self):
+        main_py = (ROOT / 'qt_qml/main.py').read_text(encoding='utf-8')
+        self.assertIn('QAbstractNativeEventFilter', main_py)
+        native = self._function_code('qt_qml/main.py', 'nativeEventFilter')
+        self.assertIn('handle_native_event', native)
+        install = self._function_code('qt_qml/main.py', 'install_power_filter')
+        self.assertIn('installNativeEventFilter', install)
+        self.assertIn('attach_power_filter', install)
+        load = self._function_code('qt_qml/main.py', 'load_window')
+        self.assertIn('install_power_filter(shell)', load,
+                      'QML 入口必须安装休眠唤醒过滤器')
+
+    def test_qml_shell_connects_all_resume_targets(self):
+        init = self._function_code('qt_qml/shell.py', '__init__')
+        self.assertIn('PowerMonitor(self)', init)
+        self.assertIn('self.power_monitor.resumed.connect(self.voice.handle_system_resume)', init)
+        self.assertIn('self.power_monitor.resumed.connect(self.hotkey_engine.handle_system_resume)', init)
+        self.assertIn('self.power_monitor.resumed.connect(self._reassert_float_topmost)', init)
+        shutdown = self._function_code('qt_qml/shell.py', 'shutdown')
+        self.assertIn('removeNativeEventFilter', shutdown)
+
+    def test_posted_wm_powerbroadcast_triggers_resume(self):
+        """真发一条 WM_POWERBROADCAST，验证 QML 过滤器与 PowerMonitor 打通。"""
+        import ctypes
+        import time
+
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        from qt_qml.main import PowerNativeEventFilter
+        from qt_web.power_monitor import PowerMonitor, WM_POWERBROADCAST
+
+        app = QApplication.instance()
+        if app is None:
+            app = QApplication([])
+        if not isinstance(app, QApplication):
+            self.skipTest('当前测试进程只有 QCoreApplication，无法创建窗口句柄')
+        monitor = PowerMonitor()
+        fired = []
+        monitor.resumed.connect(lambda: fired.append(1))
+        event_filter = PowerNativeEventFilter(monitor)
+        app.installNativeEventFilter(event_filter)
+        widget = QWidget()
+        try:
+            hwnd = int(widget.winId())
+            if not hwnd:
+                self.skipTest('当前平台不提供 HWND')
+            ok = ctypes.windll.user32.PostMessageW(hwnd, WM_POWERBROADCAST, 0x0012, 0)
+            self.assertTrue(ok, 'PostMessageW 发送失败')
+            deadline = time.monotonic() + 1.5
+            while not fired and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertEqual(fired, [1], 'WM_POWERBROADCAST 没有触发 PowerMonitor.resumed')
+        finally:
+            app.removeNativeEventFilter(event_filter)
+            widget.deleteLater()
+
+
 if __name__ == '__main__':
     unittest.main()

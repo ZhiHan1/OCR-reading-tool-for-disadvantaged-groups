@@ -3,10 +3,11 @@
 公共骨架见 controllers/scan_mode_controller.py。
 漫画模式复用功能3的扫描间隔 / 历史条数配置（设置页也是按此保存的）。
 
-与功能3 一样，漫画模式也做「稳定确认 + 切换兜底」：
+与功能3 一样，漫画模式也做「稳定确认」：
 手动下滑页面时，OCR 每帧都会捕获滚动中的中间态（半行字、半段话、错位），
 若每帧立即朗读就会读半个字、读乱序、重复读。这里要求「连续 stable_frames
-帧得到相同的新增文字」才朗读，滑动中间态自然被过滤掉。
+帧得到相同的新增文字」才朗读，滑动中间态自然被过滤掉；未确认候选在切换
+或消失时直接丢弃，不补读。
 """
 from controllers.scan_mode_controller import ScanModeController
 from core.history_manager import HistoryManager
@@ -64,9 +65,7 @@ class MangaController(ScanModeController):
         """
         text = (text or "").strip()
         if not text:
-            # 画面暂时无字：上一帧未确认的新增文字视为切换，直接补读
-            if self._pending_new:
-                self._speak_new(self._pending_new, self._pending_full)
+            # 画面暂时无字：未确认候选直接丢弃，不补读（中间态不可信）
             self._reset_pending()
             return
 
@@ -74,9 +73,7 @@ class MangaController(ScanModeController):
         new_part = self._extract_new_part(text)
 
         if not new_part:
-            # 无新增（页面静止）：上一帧未确认的候选若已滚走，补读
-            if self._pending_new:
-                self._speak_new(self._pending_new, self._pending_full)
+            # 无新增（页面静止）：清空未确认候选，不补读
             self._reset_pending()
             return
 
@@ -109,7 +106,5 @@ class MangaController(ScanModeController):
         # 写入历史（记录完整文本，供后续帧做增量参照）
         self.history.add(full_text or new_part)
 
-        # 显示并朗读新增部分；返回 True 表示翻译已接管，不再朗读原文
-        if self._show_result(new_part):
-            return
-        self.tts.speak(new_part)
+        # 显示并朗读新增部分（翻译接管时 `_speak` 不朗读，E/KB-PERF-044）
+        self._speak(new_part)

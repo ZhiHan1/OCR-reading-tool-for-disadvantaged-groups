@@ -110,33 +110,24 @@ class QtResultRouter(QObject):
         "voice_input": ("voice_result_text", False),
     }
 
-    # 翻译结果显示目标表（与旧 _TRANSLATION_TARGETS 一致）
-    _TRANSLATION_TARGETS = {
-        "manga": ("result_text", "manga_enabled", False, False),
-        "game": ("result_text", "game_enabled", False, False),
-        "func1": ("result_text", "func1_enabled", False, None),
-        "func2": ("result_text", "func2_enabled", False, None),
-        "func3": ("result_text", "func3_enabled", False, False),
-    }
-
     # 结果追加信号（主线程槽）
     result_to_display = Signal(str, str, bool)
     # 剪贴板复制请求（主线程槽）
     copy_requested = Signal(str)
 
-    def __init__(self, config, translation_manager, tts_service, get_widget, parent=None):
+    def __init__(self, config, translation_manager, parent=None):
         """
         Args:
             config: 配置管理器
-            translation_manager: 翻译队列管理器
-            tts_service: TTS 服务
-            get_widget: 回调 (attr_name) -> QWidget，用于取结果文本框等控件
+            translation_manager: 翻译队列管理器（只用来**提交**翻译请求）
+
+        注意：这里不再接 ``tts_service`` / ``get_widget``。它们是旧「翻译结果
+        落地」链路（已删）的依赖；结果落地现在由 ``qt_web/main.py`` 负责，
+        路由只做「显示 / 复制 / 是否交给翻译」三件事。
         """
         super().__init__(parent)
         self.config = config
         self.translation_manager = translation_manager
-        self.tts = tts_service
-        self._get_widget = get_widget
 
     # ---- 路由（调用方线程同步执行） ----
 
@@ -202,53 +193,12 @@ class QtResultRouter(QObject):
             return False
         return bool(self.config.get("recognition", f"{mode}_copy", default=False))
 
-    # ---- 翻译结果回填（主线程槽） ----
-
-    def handle_translation_results(self, results):
-        """处理翻译队列取出的结果（主线程调用）。
-
-        Args:
-            results: [(result, mode), ...] 来自 translation_manager.drain_results()
-        """
-        from controllers.translation_manager import MANUAL_MODE
-        for result, mode in results:
-            if mode == MANUAL_MODE:
-                self._show_manual_result(result)
-            else:
-                self._display_translation_result(result, mode)
-
-    def _display_translation_result(self, result: str, mode: str):
-        target = self._TRANSLATION_TARGETS.get(mode)
-        if target is None:
-            self._append_result("result_text", f"翻译: {result}")
-            return
-
-        widget_attr, enabled_key, replace, fixed_interrupt = target
-        self._append_result(widget_attr, f"翻译: {result}", replace=replace)
-
-        if not self.config.get("translation", enabled_key, default=False):
-            return
-        if not self._should_read_aloud(mode):
-            return
-
-        if fixed_interrupt is None:
-            queue_mode = self.config.get("tts", f"{mode}_queue_mode", default=True)
-            interrupt_mode = not queue_mode
-        else:
-            interrupt_mode = fixed_interrupt
-
-        print(f"[自动翻译] 开始朗读翻译结果（{mode}, 打断={interrupt_mode}）: {result[:50]}...")
-        self.tts.speak(result, interrupt=interrupt_mode)
-
-    def _show_manual_result(self, result: str):
-        """手动翻译结果回填到翻译页输出框（不朗读、不进结果框）。"""
-        self._append_result("translate_output_text", result, replace=True)
-
-    def _should_read_aloud(self, mode: str) -> bool:
-        if mode not in ("func1", "func2"):
-            return True
-        return bool(self.config.get("recognition", f"{mode}_read", default=True))
-
-    def _append_result(self, widget_attr: str, text: str, replace: bool = False):
-        """在主线程向结果框追加/替换文本（通过信号转发）。"""
-        self.result_to_display.emit(widget_attr, text, replace)
+    # ---- 翻译结果不在这里落地 ----
+    #
+    # 历史上这里有一整条「翻译结果落地」链路（handle_translation_results /
+    # _display_translation_result / _show_manual_result / _should_read_aloud /
+    # _TRANSLATION_TARGETS），对应原生 Qt 版的实现。Web 版把这件事实现在
+    # ``qt_web/main.py::_drain_translations`` → ``_deliver_translation``，
+    # 所以那批方法**没有任何调用点**，已于 2026-12-23 删除（KB-PERF-044 C 项）。
+    #
+    # 本类现在的职责只有三件：显示结果、按开关复制、判定是否交给翻译。

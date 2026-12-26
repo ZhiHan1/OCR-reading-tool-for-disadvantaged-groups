@@ -33,7 +33,8 @@ class TTSService:
         )
         self.manager.start()
 
-    def speak(self, text: str, interrupt: bool = False, dedup: bool = True):
+    def speak(self, text: str, interrupt: bool = False, dedup: bool = True,
+              realtime: bool = False):
         """
         朗读文本
 
@@ -42,13 +43,21 @@ class TTSService:
             interrupt: 是否打断当前朗读
             dedup: 是否启用「同一句 2 秒内不重复朗读」的兜底去重。
                    功能1/功能2 手动触发必须传 False，否则重复点同一句会被静默丢弃。
+            realtime: 是否为实时字幕（功能3）。排队积压超过
+                      translation.max_lag_seconds 且后面还有更新的一句时会跳过，
+                      避免播出早已离屏的内容（KB-TR-010）。
         """
         if text:
-            self.manager.add(text, interrupt=interrupt, dedup=dedup)
+            self.manager.add(text, interrupt=interrupt, dedup=dedup, realtime=realtime)
+
+    def skipped_stale_count(self) -> int:
+        """因播出时已过期被跳过的实时字幕条数（累计）"""
+        return self.manager.skipped_stale_count()
 
     def stop_current(self):
         """停止当前朗读"""
         self.manager.stop_current()
+
 
     def stop(self):
         """停止TTS服务"""

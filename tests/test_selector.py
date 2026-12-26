@@ -122,5 +122,78 @@ class SelectorEntryTest(unittest.TestCase):
         self.assertEqual(left, [], "框选结束后仍有可见遮罩窗口")
 
 
+class RedirectionSurfaceTest(unittest.TestCase):
+    """守住「遮罩必须是带 DWM 重定向表面的普通窗口」。
+
+    背景（2026-12-24 实测）：``qt_qml/main.py:26`` 为 DWM Mica 设了
+    ``QT_QPA_DISABLE_REDIRECTION_SURFACE=1``，Qt 会给进程内**每个**顶层窗口套上
+    ``WS_EX_NOREDIRECTIONBITMAP``。带该样式位的窗口没有重定向表面，QWidget 的
+    QPainter 光栅内容无处呈现——现象是「框选能收鼠标、坐标也对、paintEvent 照跑，
+    但屏幕上完全没有暗化」。且该样式位只能在建窗时决定，建完再用
+    ``SetWindowLongPtr`` 清除会被 Windows 拒绝（ERROR_INVALID_PARAMETER 87）。
+
+    所以 ``_ScreenShade`` 必须在建原生窗口的瞬间摘掉该变量，建完立刻还原。
+    """
+
+    ENV = "QT_QPA_DISABLE_REDIRECTION_SURFACE"
+    NOREDIR = 0x00200000
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        import qt_ui.selector as selmod
+
+        cls.selmod = selmod
+
+    def setUp(self):
+        self._prev = os.environ.get(self.ENV)
+        os.environ[self.ENV] = "1"   # 模拟 Mica 版应用（qt_qml/main.py:26）
+
+    def tearDown(self):
+        if self._prev is None:
+            os.environ.pop(self.ENV, None)
+        else:
+            os.environ[self.ENV] = self._prev
+
+    def _make_shade(self):
+        return self.selmod._ScreenShade(self.app.primaryScreen(),
+                                        self.selmod.QtRegionSelector())
+
+    def test_env_removed_while_creating_native_window(self):
+        """建窗那一刻环境变量必须是「缺席」，建完必须原样还原。"""
+        shade_cls = self.selmod._ScreenShade
+        orig_winid = shade_cls.winId
+        seen = {}
+
+        def spy(inner_self):
+            seen["env"] = os.environ.get(self.ENV, "<absent>")
+            return orig_winid(inner_self)
+
+        shade_cls.winId = spy
+        try:
+            w = self._make_shade()
+        finally:
+            shade_cls.winId = orig_winid
+            w.deleteLater()
+        after = os.environ.get(self.ENV)
+        self.assertEqual(seen.get("env"), "<absent>",
+                         "创建遮罩原生窗口时未摘掉 %s（遮罩会画不上屏）" % self.ENV)
+        self.assertEqual(after, "1",
+                         "创建遮罩后未还原 %s（之后创建的窗口会丢 Mica）" % self.ENV)
+
+    def test_shade_hwnd_has_no_noredirection_style(self):
+        """真窗口层面：遮罩 HWND 的扩展样式不能带 WS_EX_NOREDIRECTIONBITMAP。"""
+        import ctypes
+
+        w = self._make_shade()
+        try:
+            hwnd = int(w.winId())
+        finally:
+            w.deleteLater()
+        ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF
+        self.assertEqual(ex & self.NOREDIR, 0,
+                         "遮罩窗口带了 WS_EX_NOREDIRECTIONBITMAP（ex=0x%08X）" % ex)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

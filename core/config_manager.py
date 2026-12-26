@@ -1,6 +1,7 @@
 """
 配置管理器 - 从 YAML 文件加载配置
 """
+import logging
 import os
 import copy
 import math
@@ -8,6 +9,8 @@ import functools
 
 import yaml
 from utils.paths import resolve_path, resource_root
+
+logger = logging.getLogger(__name__)
 
 # libyaml 的 C 加速加载器比纯 Python 版快 7~8 倍（config.yaml 实测 6.2ms -> 0.75ms）。
 # 未装 libyaml 时回退纯 Python 版，行为完全一致。
@@ -58,7 +61,7 @@ def validate_config(data):
     check(data, defaults)
     limits = {('tts','rate'):(-10,10), ('tts','pitch'):(-10,10), ('tts','volume'):(0,1),
               ('asr','segment_silence_ms'):(400,2000), ('asr','turn_silence_ms'):(2000,10000),
-              ('asr','idle_exit_seconds'):(0,86400)}
+              ('asr','idle_exit_seconds'):(0,86400), ('asr','idle_release_seconds'):(0,86400)}
     for section in ('func3','manga_mode','game_mode'):
         limits[('ocr',section,'scan_interval')]=(0.05,60)
         limits[('ocr',section,'stable_frames')]=(1,10)
@@ -72,9 +75,17 @@ def validate_config(data):
         if value is not None and not low <= value <= high:
             raise ValueError('.'.join(keys) + f' 必须在 {low}～{high} 之间')
     for section,key,choices in [('asr','input_mode',('manual','realtime','auto')),
+                                ('asr','backend_engine',('funasr','sensevoice','paraformer_onnx')),
+                                ('asr','sensevoice_language',('auto','zh','en','yue','ja','ko')),
                                 ('ui','web_theme',('dark','light')),('tts','backend',('sapi','edge'))]:
         value=data.get(section,{}).get(key)
         if value is not None and value not in choices: raise ValueError(f'{section}.{key} 不受支持')
+    sensevoice_path=data.get('asr',{}).get('sensevoice_path')
+    if sensevoice_path is not None and len(str(sensevoice_path))>500:
+        raise ValueError('asr.sensevoice_path 过长')
+    sensevoice_threads=data.get('asr',{}).get('sensevoice_threads')
+    if sensevoice_threads is not None and not 1 <= sensevoice_threads <= 16:
+        raise ValueError('asr.sensevoice_threads 必须在 1～16 之间')
     device_name=data.get('asr',{}).get('device_name')
     if device_name is not None and len(str(device_name))>200:
         raise ValueError('asr.device_name 过长')
@@ -97,7 +108,18 @@ class Config:
         self._persisted = copy.deepcopy(self.data)
 
     def _load_config(self):
-        """加载配置文件"""
+        """加载配置文件
+
+        **输出纪律（KB-GOT-017）**：成功加载**不输出**。
+
+        这个函数在两点上被高频调用：
+        - `qt_web/voice_worker.py` 每 5 秒热重载一次（改闲置退出时间用）；
+        - `qt_web/voice_pipeline.py::prepare()` 每次点麦克风一次。
+        成功路径用 `print` 会变成持续刷屏（用户反馈的直接来源）。
+
+        失败路径**保留 print**：配置文件不存在/写坏/内容无效，
+        都是用户必须知道、且需要动手修的真实异常。
+        """
         if not self.config_path.exists():
             print(f"[配置] 配置文件不存在: {self.config_path}")
             return self._default_config()
@@ -105,7 +127,6 @@ class Config:
         try:
             with open(self.config_path, "r", encoding="utf-8") as f:
                 data = yaml.load(f, Loader=_Loader)
-                print(f"[配置] 已加载配置文件: {self.config_path}")
         except Exception as e:
             print(f"[配置] 加载配置文件失败: {e}")
             return self._default_config()
@@ -115,6 +136,8 @@ class Config:
         if not isinstance(data, dict):
             print(f"[配置] 配置文件内容无效（{type(data).__name__}），使用默认配置")
             return self._default_config()
+
+        logger.debug("[配置] 已加载配置文件: %s", self.config_path)
         return data
 
     def _default_config(self):

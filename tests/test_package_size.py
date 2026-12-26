@@ -19,15 +19,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 SPEC = ROOT / 'OCR_Reader_Web.spec'
+QML_SPEC = ROOT / 'OCR_Reader_Qml.spec'
 
 
-def _load_spec_namespace():
+def _load_spec_namespace(spec=SPEC):
     """把 spec 里的 _QT_KEEP 与 no_weights 取出来单独执行（不触发真实打包）。"""
-    source = SPEC.read_text(encoding='utf-8')
+    source = spec.read_text(encoding='utf-8')
     tree = ast.parse(source)
     namespace = {'Path': Path}
+    wanted = {'_QT_KEEP', '_QML_KEEP_DIRS', '_QML_KEEP_CONTAINERS', '_ASR_ONLY_EXCLUDES'}
     for node in tree.body:
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == '_QT_KEEP':
+        if (isinstance(node, ast.Assign)
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in wanted):
             exec(compile(ast.Module([node], []), '<spec>', 'exec'), namespace)
         elif isinstance(node, ast.FunctionDef) and node.name == 'no_weights':
             exec(compile(ast.Module([node], []), '<spec>', 'exec'), namespace)
@@ -168,6 +172,136 @@ class CudaRuntimeTest(unittest.TestCase):
         no_weights = _load_spec_namespace()['no_weights']
         kept = no_weights([['onnxruntime/capi/onnxruntime_providers_tensorrt.dll', '', '']])
         self.assertEqual(kept, [], 'TensorRT EP 与本项目无关')
+
+
+class QmlSpecTest(unittest.TestCase):
+    """⑤ QML 版 spec：保留 QtQuick + FluentWinUI3 闭包，剔除 WebEngine 与演示模块。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ns = _load_spec_namespace(QML_SPEC)
+        cls.keep = cls.ns['_QT_KEEP']
+
+    def _filter(self, *names):
+        items = [[f'PySide6/{n}', '', ''] for n in names]
+        return {Path(i[0]).name for i in self.ns['no_weights'](items)}
+
+    def test_qml_runtime_kept(self):
+        required = [
+            'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Network.dll',
+            'Qt6OpenGL.dll', 'Qt6Qml.dll', 'Qt6QmlModels.dll',
+            'Qt6QmlWorkerScript.dll', 'Qt6Quick.dll', 'Qt6QuickControls2.dll',
+            'Qt6QuickControls2Basic.dll', 'Qt6QuickControls2FluentWinUI3.dll',
+            'Qt6QuickControls2FluentWinUI3StyleImpl.dll',
+            'Qt6QuickControls2Fusion.dll', 'Qt6QuickControls2Impl.dll',
+            'Qt6QuickEffects.dll', 'Qt6QuickLayouts.dll', 'Qt6QuickShapes.dll',
+            'Qt6QuickTemplates2.dll', 'Qt6Svg.dll', 'opengl32sw.dll',
+        ]
+        kept = self._filter(*required)
+        self.assertEqual(kept, set(required), f'这些 QML 运行库必须保留: {required}')
+
+    def test_qml_webengine_stripped(self):
+        names = ['Qt6WebEngineCore.dll', 'Qt6WebEngineWidgets.dll',
+                 'Qt6WebEngineQuick.dll', 'Qt6WebChannel.dll',
+                 'Qt6Quick3D.dll', 'Qt6Pdf.dll', 'Qt6Charts.dll']
+        kept = self._filter(*names)
+        self.assertEqual(kept, set(), f'QML 版不应包含这些模块: {kept}')
+
+    def test_qml_modules_kept(self):
+        modules = [
+            'qml/QtQml/qmldir', 'qml/QtQml/Models/qmldir',
+            'qml/QtQml/WorkerScript/qmldir',
+            'qml/QtQuick/qmldir', 'qml/QtQuick/Window/qmldir',
+            'qml/QtQuick/Layouts/qmldir', 'qml/QtQuick/Effects/qmldir',
+            'qml/QtQuick/Shapes/qmldir', 'qml/QtQuick/Templates/qmldir',
+            'qml/QtQuick/Controls/qmldir',
+            'qml/QtQuick/Controls/Basic/qmldir',
+            'qml/QtQuick/Controls/Basic/impl/plugins.qmltypes',
+            'qml/QtQuick/Controls/Fusion/qmldir',
+            'qml/QtQuick/Controls/FluentWinUI3/qmldir',
+            'qml/QtQuick/Controls/FluentWinUI3/Button.qml',
+            'qml/QtQuick/Controls/FluentWinUI3/impl/plugins.qmltypes',
+            'qml/QtQuick/Controls/impl/qmldir',
+            'plugins/qmltooling/qmldbg_native.dll',
+        ]
+        kept_paths = {
+            item[0].replace('\\', '/')
+            for item in self.ns['no_weights'](
+                [[f'PySide6/{m}', '', ''] for m in modules]
+            )
+        }
+        self.assertNotIn('PySide6/plugins/qmltooling/qmldbg_native.dll',
+                         kept_paths, '发布版不带 QML 调试插件')
+        missing = sorted(f'PySide6/{m}' for m in modules
+                         if not m.endswith('.dll')
+                         and f'PySide6/{m}' not in kept_paths)
+        self.assertEqual(missing, [], f'这些 QML 模块文件必须保留: {missing}')
+
+    def test_qml_unused_modules_and_designers_removed(self):
+        unused = [
+            'qml/QtQuick/Controls/Imagine/qmldir',
+            'qml/QtQuick/Controls/Material/qmldir',
+            'qml/QtQuick/Controls/Universal/qmldir',
+            'qml/QtQuick/Controls/Windows/qmldir',
+            'qml/QtQuick/Controls/designer/qmldir',
+            'qml/QtQuick/Shapes/DesignHelpers/qmldir',
+            'qml/QtQuick/Shapes/DesignHelpers/qtquickshapesdesignhelpersplugin.dll',
+            'qml/QtQuick/Pdf/qmldir',
+            'qml/QtQuick3D/qmldir',
+            'qml/QtCharts/qmldir',
+            'qml/QtQuick/Dialogs/qmldir',
+            'qml/Qt/labs/animation/qmldir',
+        ]
+        kept_paths = {
+            item[0].replace('\\', '/')
+            for item in self.ns['no_weights'](
+                [[f'PySide6/{m}', '', ''] for m in unused]
+            )
+        }
+        self.assertEqual(kept_paths, set(), f'这些模块应被剔除: {sorted(kept_paths)}')
+
+    def test_qml_weights_stripped(self):
+        items = [[f'_internal/{name}', '', ''] for name in
+                 ('model.onnx', 'model.pt', 'x.gguf', 'x.safetensors')]
+        self.assertEqual(self.ns['no_weights'](items), [],
+                         '模型权重不能进 QML 包')
+
+    def test_qml_kept_dll_names_sane(self):
+        for name in self.keep:
+            self.assertTrue(name.startswith(('qt6', 'pyside6', 'opengl32sw')),
+                            f'保留清单里的 {name} 不像 Qt 模块')
+
+    def test_qml_spec_source_assets_and_excludes(self):
+        source = QML_SPEC.read_text(encoding='utf-8')
+        self.assertIn("'qt_qml/qml'", source,
+                      'QML spec 必须收录 qt_qml/qml 数据目录')
+        self.assertNotIn("'qt_web/web'", source,
+                         'QML spec 不能收录 Web 前端资源')
+        self.assertIn('qml_entry.py', source, 'QML spec 入口必须是 qml_entry.py')
+        self.assertIn('PySide6.QtWebEngineCore', source,
+                      'QML GUI 必须排除 QtWebEngineCore')
+        # 反向验证抓到的真实缺陷：worker 入口 --self-test 要导入
+        # qt_web.release_worker_check；若把它写进 worker 的 excludes，
+        # 打包能过但 worker 自检报 ModuleNotFoundError（no report）。
+        tree = ast.parse(source)
+        worker = next(
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name) and n.func.id == 'Analysis'
+            and n.args
+            and any(isinstance(a, ast.Constant) and a.value == 'voice_worker_entry.py'
+                    for a in ast.walk(n.args[0]))
+        )
+        excludes = {
+            node.value for node in ast.walk(
+                next(kw.value for kw in worker.keywords if kw.arg == 'excludes')
+            )
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        self.assertNotIn('qt_web.release_worker_check', excludes,
+                         'worker 自检依赖 qt_web.release_worker_check，不能从 worker 排除')
+        self.assertIn('qt_web.release_gui_check', excludes,
+                      'worker 不需要 GUI 自检模块')
 
 
 if __name__ == '__main__':

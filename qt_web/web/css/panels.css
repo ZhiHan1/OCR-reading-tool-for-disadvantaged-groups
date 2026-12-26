@@ -144,7 +144,8 @@
     padding: 8px 12px;
     display: flex; align-items: center; justify-content: flex-end;
     background: var(--glass-2);
-    backdrop-filter: blur(10px);
+    backdrop-filter: blur(var(--gb));
+  -webkit-backdrop-filter: blur(var(--gb));
     border: 1px solid var(--line);
   }
   .config-bar { display: flex; align-items: center; gap: 8px; }

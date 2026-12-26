@@ -5,6 +5,7 @@
 from typing import Optional, List, Callable
 from abc import ABC, abstractmethod
 import threading
+import time
 
 
 class TranslationModel(ABC):
@@ -99,6 +100,30 @@ class TranslationService:
             except ImportError as e:
                 print(f"[翻译服务] {label}不可用: {e}")
 
+    @classmethod
+    def ensure_backend(cls, key: str):
+        """按需注册单个后端（S4，KB-PERF-043）。
+
+        后端首次真正被加载/使用时才 import，避免构造 ``TranslationService``
+        时把四个后端（其中 ``custom_openai`` 实测 ~122 ms）一次全导入。
+        已注册时直接返回；失败按原口径返回 None（并打印同样一行日志）。
+        """
+        if key in cls.AVAILABLE_MODELS:
+            return cls.AVAILABLE_MODELS[key]
+        backend = next((b for b in cls._BACKENDS if b[0] == key), None)
+        if backend is None:
+            return None
+        _, module_name, class_name, label = backend
+        import importlib
+
+        try:
+            module = importlib.import_module(module_name)
+            cls.AVAILABLE_MODELS[key] = getattr(module, class_name)
+            return cls.AVAILABLE_MODELS[key]
+        except ImportError as e:
+            print(f"[翻译服务] {label}不可用: {e}")
+            return None
+
     def __init__(self, model_name: str = "gguf", source_lang: str = "auto", target_lang: str = "zh"):
         """
         初始化翻译服务
@@ -111,8 +136,13 @@ class TranslationService:
             source_lang: 源语言
             target_lang: 目标语言
         """
-        # 尝试注册可用模型（延迟导入，缺少依赖时不影响启动）
-        self._register_backends()
+        # S4（KB-PERF-043）：不再在构造期一次导入全部后端。只注册配置里
+        # 真正要用的那一个；其余后端在首次被加载/查询时才 ``ensure_backend``。
+        # 只用 gguf 的会话不导入其它后端（S4）。
+        if model_name in self.AVAILABLE_MODELS:
+            pass
+        elif model_name:
+            self.ensure_backend(model_name)
 
         self.model_name = model_name
         self.source_lang = source_lang
@@ -123,7 +153,20 @@ class TranslationService:
         self._lock = threading.RLock()
 
         # 模型后台保持管理（避免重复加载）
-        self._idle_timer = None
+        #
+        # **不再每次翻译都新建 Timer 线程**（KB-PERF-040）：原来
+        # `_reset_idle_timer()` 每翻译一句就 `threading.Timer(...).start()`，
+        # 等于频繁线程创建/销毁（翻译可以很密集）。
+        # 改为「记录最后活动时间 + 一条常驻 watchdog 定期检查」。
+        self._idle_timer = None          # 保留字段名以兼容既有引用
+        self._last_active = 0.0          # 最后一次翻译完成的 monotonic 时间
+        # 是否允许 watchdog 自动卸载。
+        # **不能用 `_last_active == 0` 当"停用"标记**（KB-PERF-040）：
+        # watchdog 会把 0 重新当成"刚开始活动"，于是 release 之后
+        # 过一个超时又把模型卸了一遍（实测抓到）。
+        self._idle_armed = False
+        self._watchdog = None
+        self._watchdog_stop = threading.Event()
         # 闲置多久卸载模型（秒）。GGUF 权重约 1.4GB，默认只保留一分钟；
         # 设为 0 表示不自动卸载，模型常驻。
         try:
@@ -144,6 +187,9 @@ class TranslationService:
         if self.current_model is not None:
             return True
 
+        # S4：模型名可能是尚未注册的后端 —— 按需注册，缺依赖时返回 False。
+        if self.model_name and self.model_name not in self.AVAILABLE_MODELS:
+            self.ensure_backend(self.model_name)
         if self.model_name not in self.AVAILABLE_MODELS:
             # 配置的模型不可用，尝试任一可用模型
             if not self.AVAILABLE_MODELS:
@@ -155,6 +201,8 @@ class TranslationService:
 
     def _load_model(self, model_name: str):
         """加载指定模型"""
+        if model_name and model_name not in self.AVAILABLE_MODELS:
+            self.ensure_backend(model_name)
         if model_name not in self.AVAILABLE_MODELS:
             print(f"[翻译服务] 模型 {model_name} 不存在")
             # 尝试使用第一个可用模型
@@ -264,13 +312,9 @@ class TranslationService:
         """
         self._release_model_nonblocking()
 
-        # 取消未触发的空闲卸载定时器，避免它稍后再操作一次
-        if self._idle_timer:
-            try:
-                self._idle_timer.cancel()
-            except Exception:
-                pass
-            self._idle_timer = None
+        # 停用自动卸载：显式释放后不该再被 watchdog 卸一次（KB-PERF-040）。
+        self._idle_armed = False
+        self._last_active = 0.0
 
         print("[翻译服务] 已释放模型，将在下次翻译时按最新配置重新加载")
 
@@ -313,17 +357,48 @@ class TranslationService:
             return text
 
     def _reset_idle_timer(self):
-        """重置空闲计时器"""
+        """记录活动时间并允许自动卸载（不再新建线程，KB-PERF-040）。
+
+        真正做卸载判断的是 `_ensure_watchdog()` 里那条**常驻**线程：
+        它每 5 秒看一次「距上次活动过了多久」，超过 `_idle_timeout` 才卸载。
+        """
         if self._idle_timeout <= 0:
             return
-        # 取消旧的定时器
-        if self._idle_timer:
-            self._idle_timer.cancel()
+        self._idle_armed = True
+        self._last_active = time.monotonic()
+        self._ensure_watchdog()
 
-        # 设置新的定时器（默认 60 秒无活动后卸载模型）
-        self._idle_timer = threading.Timer(self._idle_timeout, self._unload_idle_model)
-        self._idle_timer.daemon = True
-        self._idle_timer.start()
+    def _ensure_watchdog(self):
+        """懒启动唯一一条空闲监控线程（幂等）。"""
+        if self._watchdog is not None and self._watchdog.is_alive():
+            return
+        if self._idle_timeout <= 0:
+            return
+        self._watchdog_stop.clear()
+        self._watchdog = threading.Thread(
+            target=self._watchdog_loop, daemon=True, name="TransIdleWatchdog")
+        self._watchdog.start()
+
+    def _watchdog_loop(self):
+        """每 5 秒检查一次空闲时长；超时则卸载模型。"""
+        # 检查间隔取超时的 1/6（至少 1 秒），既不过度唤醒也能及时卸载
+        interval = max(1.0, min(5.0, self._idle_timeout / 6.0))
+        while not self._watchdog_stop.wait(interval):
+            # `_idle_armed` 为假表示「从未活动」或「已被显式释放」——
+            # 两种情况都不该由 watchdog 动手。
+            if not self._idle_armed:
+                continue
+            if self.current_model is None:
+                continue
+            if time.monotonic() - self._last_active >= self._idle_timeout:
+                self._unload_idle_model()
+                # 卸载后解除武装，避免反复打印/重复尝试
+                self._idle_armed = False
+                self._last_active = 0.0
+
+    def shutdown_watchdog(self):
+        """停止监控线程（进程退出/服务销毁时调用）。"""
+        self._watchdog_stop.set()
 
     def _unload_idle_model(self):
         """卸载空闲模型"""
@@ -400,6 +475,10 @@ class TranslationService:
         Returns:
             模型信息列表 [{"name": "模型名", "hint": "提示文字"}, ...]
         """
+        # S4：列表查询是「用到哪个后端才注册哪个」的入口 —— 需要全部候选时
+        # 一次性 ensure 全部后端（此前是构造期就全导入，现在推迟到这里/首次翻译）。
+        for key, _module_name, _class_name, _label in self._BACKENDS:
+            self.ensure_backend(key)
         models = []
         for model_key, model_class in self.AVAILABLE_MODELS.items():
             try:

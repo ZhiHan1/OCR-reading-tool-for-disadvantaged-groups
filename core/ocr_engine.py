@@ -46,9 +46,18 @@ class OCREngine:
         )
 
         # ONNX Runtime 的算子内并行线程数。
-        # 默认 -1 会按物理核心数开满（8 核机器上是 8~16 条），
-        # 单次小图推理根本吃不满，反而让 CPU 瞬间冲到 100%、温度飙升。
-        # 限制在 4 条后峰值明显下降，单帧耗时几乎不变。
+        # 默认 -1 会按物理核心数开满（16 核机器上是 16 条），
+        # 单次小图推理根本吃不满，理论上会让 CPU 瞬间冲高。
+        #
+        # ⚠ 实测（2026-11-17，`tools/bench_ocr_threads.py`，CPU 模式）：
+        #     限 4 线程：峰值 WS 203 MB / commit 658 MB / 单帧 97.1 ms
+        #     默认 -1 ：峰值 WS 204 MB / commit 660 MB / 单帧 101.1 ms
+        #   即**省 1 MB、快 4 ms，都在噪声内**。
+        # 原注释写的「峰值明显下降」在当前 rapidocr + onnxruntime 版本上不成立
+        # （旧版 OpenBLAS 那种按核数预留 500 MB 工作区的现象不适用于 ORT 线程池）。
+        #
+        # 仍保留该配置的原因：多核 + 大图场景下限制 intra_op 仍可能有意义，
+        # 且实测没有变差。**不要把它当成性能优化来宣传。**
         try:
             self.intra_op_num_threads = int(
                 self.config.get("ocr", "intra_op_num_threads", default=4)
@@ -115,8 +124,20 @@ class OCREngine:
         device, _ = self._resolve_device()
         device_id = device["id"]
 
-        # 线程数只对 CPU 有意义：GPU 推理时开多线程反而会和 CUDA 抢调度
-        if device_id != "cpu" and self.intra_op_num_threads > 0:
+        # 线程数只对 CPU 有意义：GPU 推理时开多线程反而会和 CUDA 抢调度。
+        #
+        # ⚠ 这里原来写成 `if device_id != "cpu"`，**与注释完全相反**，
+        # 导致 `intra_op_num_threads` 只在 GPU 时生效、CPU 时从不设置
+        # （KB-PERF-026）。而 CPU 正是唯一需要限线程的场景：
+        # 不设置时 rapidocr 走默认 -1 = 开满所有核心，
+        # 在 16 核机器上会预留大量 OpenBLAS/ORT 线程池（见 KB-PERF-005）。
+        #
+        # 键名已核实（rapidocr 2.x）：
+        #   OrtInferSession._init_sess_opts(cfg.engine_cfg)
+        #   → cfg.get("intra_op_num_threads", -1)
+        # 而 engine_cfg 就是 EngineConfig[engine_type]，
+        # 所以 `EngineConfig.onnxruntime.intra_op_num_threads` 是正确的参数路径。
+        if device_id == "cpu" and self.intra_op_num_threads > 0:
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = self.intra_op_num_threads
             # 单图推理没有并行的子图，inter_op 开多线程只是多一份线程池
             params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
@@ -234,13 +255,17 @@ class OCREngine:
 
     def _filter_texts(self, texts):
         """
-        使用向量化操作过滤文本
-        优化: 批量处理文本长度检查
+        过滤无效文本块：
+        1. 长度检查（min_text_length）；
+        2. 至少包含一个字母/数字/汉字——RapidOCR 会把视频背景里的色块
+           识别成 "_"、"■" 等高置信度符号块，拼进正文后会变成
+           "_ The quick..."，既污染扫描结果又让相邻帧永远不一致。
         """
         return [
             cleaned for text in texts
             if (cleaned := str(text).strip())
             and len(cleaned) >= self.min_text_length
+            and any(ch.isalnum() for ch in cleaned)
         ]
 
     def _extract_texts(self, result):

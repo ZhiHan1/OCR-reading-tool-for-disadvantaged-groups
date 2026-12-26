@@ -20,12 +20,14 @@ if str(ROOT) not in sys.path:
 
 SETTINGS_JS = ROOT / "qt_web" / "web" / "js" / "pages" / "settings.js"
 API_PY = ROOT / "qt_web" / "api.py"
+ACTIONS_PY = ROOT / "controllers" / "app_actions.py"
 
 
 class TranslationModelPanelTest(unittest.TestCase):
     def setUp(self):
         self.js = SETTINGS_JS.read_text(encoding="utf-8")
         self.api = API_PY.read_text(encoding="utf-8")
+        self.actions = ACTIONS_PY.read_text(encoding="utf-8")
 
     # ---- 要求 1：移除记录按钮下线 --------------------------------
 
@@ -75,8 +77,8 @@ class TranslationModelPanelTest(unittest.TestCase):
 
     def test_scan_action_scans_twice(self):
         """后端必须连扫两轮：ModelDiscovery 稳定两轮才登记。"""
-        body = self.api[self.api.index("def do_scan_model_folders"):]
-        body = body[:body.index("def _check_model_health")]
+        body = self.actions[self.actions.index("def scan_model_folders"):]
+        body = body[:body.index("def open_model_folder")]
         self.assertGreaterEqual(
             body.count(".scan()"), 2,
             "重新扫描只扫一轮找不到任何模型（ModelDiscovery 要求稳定两轮）",
@@ -84,8 +86,8 @@ class TranslationModelPanelTest(unittest.TestCase):
 
     def test_scan_action_returns_models(self):
         """响应体里必须带回最新模型列表，前端才能就地刷新下拉。"""
-        body = self.api[self.api.index("def do_scan_model_folders"):]
-        body = body[:body.index("def _check_model_health")]
+        body = self.actions[self.actions.index("def scan_model_folders"):]
+        body = body[:body.index("def open_model_folder")]
         self.assertIn("'models': state", body)
         self.assertIn("'count'", body)
 

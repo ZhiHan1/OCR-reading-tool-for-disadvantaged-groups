@@ -132,18 +132,37 @@ class CursorInput(QObject):
         return current
 
     def begin(self, session, enabled=True):
-        self.observe()
+        # 只认「当前前台就是外部窗口」：从本程序内（主窗口/悬浮麦克风）开始录音时
+        # 前台是本进程，observe() 不会更新 last_external。此时若回退到上次的外部
+        # 窗口，文字会写进上一个应用/上一个输入框。
+        cur = self.observe()
         self.session = session
         self.enabled = enabled
-        self.target = self.last_external
+        self.target = cur if cur and cur[1] != os.getpid() else None
         self.queue.clear()
         if enabled and not self.backend.alive(self.target):
-            self._report(False, '请先在目标应用点击输入光标，再点悬浮麦克风；本次仍保留识别文字')
+            self._report(False, '请先在目标应用点击输入光标，再开始录音；本次仍保留识别文字')
 
     def cancel(self):
         self.queue.clear()
         self.target = None
         self.session = None
+
+    def cancel_pending(self):
+        """丢弃尚未发送的自动输入，并停止剪贴板恢复计时。
+
+        用户手动复制结果框文字或清空结果时调用：此时继续自动输入会覆盖
+        用户刚复制的内容，稍后的 restore_clipboard 还会把旧剪贴板写回去。
+        """
+        self.queue.clear()
+        timer = getattr(self.backend, '_restore_timer', None)
+        stop = getattr(timer, 'stop', None)
+        if callable(stop):
+            stop()
+        if hasattr(self.backend, '_clipboard_original'):
+            self.backend._clipboard_original = None
+        if hasattr(self.backend, '_clipboard_sequence'):
+            self.backend._clipboard_sequence = None
 
     def submit(self, text, session):
         if not self.enabled or not text or session != self.session:
@@ -161,7 +180,7 @@ class CursorInput(QObject):
         if time.monotonic() < self.next_send:
             return
         item = self.queue[0]
-        if not self.backend.alive(self.target):
+        if self.target is None or not self.backend.alive(self.target):
             self.queue.popleft()
             self._report(False, '原输入窗口已关闭或未选定；文字已保留在识别结果中')
             return
@@ -180,9 +199,9 @@ class CursorInput(QObject):
                 self.queue.popleft()
                 self._report(False, '输入窗口已切换，本段未自动输入；文字已保留')
             return
-        if self.target[2] and current[2] != self.target[2]:
+        if not self.target[2] or current[2] != self.target[2]:
             self.queue.popleft()
-            self._report(False, '输入控件已切换，本段保留在结果框中；重新开始录音可更新目标')
+            self._report(False, '输入控件已切换（或目标控件未知），本段保留在结果框中；重新开始录音可更新目标')
             return
         self.queue.popleft()
         try:

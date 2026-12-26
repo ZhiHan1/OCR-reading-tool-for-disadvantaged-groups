@@ -278,8 +278,11 @@ class StartupModelCheckTest(unittest.TestCase):
         names = [name for _, name in recorded]
         self.assertIn('_scan_model_folders', names, '启动应先扫目录')
         self.assertIn('_check_model_health', names, '启动必须检测模型是否齐全')
-        check_delay = dict((name, delay) for delay, name in recorded)['_check_model_health']
-        self.assertGreaterEqual(check_delay, 1000, '健康检查应延后，不拖慢启动')
+        by_name = dict((name, delay) for delay, name in recorded)
+        self.assertGreaterEqual(by_name['_scan_model_folders'], 500,
+                                '模型目录首扫要延后到界面立起来之后（S3，KB-PERF-043）')
+        self.assertGreaterEqual(by_name['_check_model_health'], 1000,
+                                '健康检查应延后，不拖慢启动')
 
     def test_frontend_handles_models_missing(self):
         app_js = (ROOT / 'qt_web/web/js/app.js').read_text(encoding='utf-8')
@@ -404,7 +407,8 @@ class AsrModelInterfaceTest(unittest.TestCase):
         suspects = []
         for path in ROOT.rglob('*.py'):
             rel = path.relative_to(ROOT).as_posix()
-            if rel.startswith(('build/', 'dist/', '.cache/')) or '__pycache__' in rel:
+            parts = path.relative_to(ROOT).parts
+            if any(part in ('.cache', 'build', 'dist', '__pycache__') for part in parts):
                 continue
             if rel == 'tests/test_external_models.py':
                 continue  # 本测试自身会提到 remove
@@ -439,10 +443,23 @@ class AsrModelInterfaceTest(unittest.TestCase):
                       '应通过过滤 records() 后落盘来清理临时条目')
 
     def test_bridge_no_longer_waits_for_import_dialog(self):
-        """bridge 的超时豁免名单不该再挂着已删除的动作名。"""
+        """bridge 的超时豁免名单不该再挂着已删除的动作名。
+
+        **判据更新（KB-PERF-038）**：原来超时豁免写成内联判断
+        `action === 'pick_folder' || ...`，现在改成 `TIMEOUTS` 表
+        （还顺带给慢动作单独放宽了超时）。保护意图不变：
+        选目录/选文件的请求**不得被 20 秒超时打断**。
+        """
         source = (ROOT / 'qt_web/web/js/core/bridge.js').read_text(encoding='utf-8')
+        # 已删除的动作名必须消失
         self.assertNotIn('asr_import_model', source)
-        self.assertIn("action === 'pick_folder'", source)
+        # 选择器类动作必须仍然不受超时限制（TIMEOUTS 里显式 null）
+        self.assertIn('TIMEOUTS', source, '必须用超时表')
+        for action in ('pick_folder', 'pick_file', 'export_config'):
+            self.assertRegex(
+                source,
+                r'%s:\s*null' % action,
+                f'{action} 必须为 null（不超时），否则用户在对话框里停留久了会被误判失败')
 
     def test_no_frontend_unreachable_handlers(self):
         """后端每个 do_* 都要有前端调用方，否则就是死接口。

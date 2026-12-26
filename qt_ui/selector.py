@@ -22,6 +22,7 @@
 """
 import ctypes
 import ctypes.wintypes
+import os
 from typing import List, Optional, Tuple
 
 from PySide6.QtCore import QEventLoop, QPoint, QRect, Qt, Signal
@@ -29,6 +30,33 @@ from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 from core.config_manager import get_config
+
+
+# qt_qml/main.py 为 DWM Mica 设的进程级开关：Qt 会给该进程内**每个**顶层窗口
+# 套上 WS_EX_NOREDIRECTIONBITMAP。带这个样式位的窗口没有 DWM 重定向表面，内容
+# 只能由 DirectComposition（QQuickWindow）呈现；而本模块的遮罩是 QWidget +
+# QPainter 光栅绘制 + WA_OpaquePaintEvent，于是"一切照常"（paintEvent 照跑、
+# 鼠标照收、坐标照返回）却永远不上屏。实测（Qt 6.12 / Win11，2026-12-24）：
+#   - Qt 在**每次建窗时**各读一次该变量（p24：摘掉后新建的窗口 ex=0x00000088，
+#     恢复后新建的又是 0x00200088），所以可在建遮罩窗口的瞬间临时摘掉；
+#   - 窗口创建后再用 SetWindowLongPtr 清该样式位会被 Windows 拒绝
+#     （err=87 ERROR_INVALID_PARAMETER），所以只能"创建前摘、创建后还原"。
+_REDIRECTION_ENV = "QT_QPA_DISABLE_REDIRECTION_SURFACE"
+
+
+def _create_native_window_without_redirection_flag(widget) -> None:
+    """在"无 NOREDIRECTIONBITMAP 开关"条件下创建 ``widget`` 的原生 HWND。
+
+    进入时摘掉环境变量并强制创建 HWND，退出时按原值还原——不影响之后创建的
+    窗口（主窗口更早创建、VoiceFloat 更晚创建，二者仍保留 Mica 所需样式）。
+    """
+    prev = os.environ.pop(_REDIRECTION_ENV, None)
+    try:
+        widget.setAttribute(Qt.WA_NativeWindow, True)
+        widget.winId()
+    finally:
+        if prev is not None:
+            os.environ[_REDIRECTION_ENV] = prev
 
 
 def _physical_cursor_pos() -> Optional[Tuple[int, int]]:
@@ -40,6 +68,36 @@ def _physical_cursor_pos() -> Optional[Tuple[int, int]]:
     except Exception:
         pass
     return None
+
+
+def _qpixmap_to_pil(pixmap):
+    """QPixmap → PIL.Image（RGBA）。
+
+    用于把框选期间抓好的画面交给 OCR（KB-SEL-007）。
+    走 QImage 内存直接构造，不经过磁盘、不依赖 Pillow 之外的库。
+    """
+    try:
+        from PIL import Image as _Image
+        from PySide6.QtGui import QImage
+    except Exception:
+        return None
+    image = pixmap.toImage()
+    if image.isNull():
+        return None
+    image = image.convertToFormat(QImage.Format_RGBA8888)
+    width, height = image.width(), image.height()
+    ptr = image.constBits()
+    # PySide6 的 constBits() 返回 memoryview，直接给 frombytes
+    buf = bytes(ptr) if not isinstance(ptr, memoryview) else ptr.tobytes()
+    stride = image.bytesPerLine()
+    expected = width * height * 4
+    if len(buf) < expected:
+        return None
+    if stride != width * 4:
+        # 去掉每行末尾的对齐填充
+        rows = [buf[y * stride: y * stride + width * 4] for y in range(height)]
+        buf = b''.join(rows)
+    return _Image.frombytes('RGBA', (width, height), buf[:expected])
 
 
 class _ScreenShade(QWidget):
@@ -55,6 +113,9 @@ class _ScreenShade(QWidget):
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        # 必须在原生窗口创建之前摘掉 Mica 用的重定向表面开关，否则遮罩画不上屏
+        # （见模块顶部 _REDIRECTION_ENV 注释）。创建后 env 已还原。
+        _create_native_window_without_redirection_flag(self)
 
         geo = screen.geometry()
         self._virtual_origin = geo.topLeft()
@@ -269,6 +330,7 @@ class QtRegionSelector(QWidget):
     def select(self) -> Optional[Tuple[int, int, int, int]]:
         """阻塞式框选，返回物理 bbox (x1, y1, x2, y2) 或 None（取消）。"""
         self._result = None
+        self._result_image = None
         self._press_physical = None
         self._current_physical = None
         self._load_config()
@@ -299,6 +361,52 @@ class QtRegionSelector(QWidget):
         self._close_shades()
 
         return self._result
+
+    def take_capture(self):
+        """取走本次框选期间抓到的原图（PIL.Image），没有则 None。
+
+        **为什么需要它（KB-SEL-007）**：
+        `capture()` 在进入框选时就把整屏抓下来了（`grabWindow(0)`），
+        用户框选时看到的就是这张图。但 `CaptureService.capture_and_select()`
+        过去是「松手后再抓一次」，于是拿到的是**松手那一刻的画面**——
+        下拉框、弹窗这类瞬态 UI 在松手时已经消失，所以永远选不中。
+
+        正确做法是直接复用框选期间那张图，保证「看到什么就识别什么」。
+        """
+        image = getattr(self, '_result_image', None)
+        self._result_image = None
+        return image
+
+    def _grab_result_image(self, physical: Tuple[int, int, int, int]):
+        """从框选期间的原图里裁出选区（物理像素 bbox）。
+
+        返回 PIL.Image；任一步失败返回 None（调用方会回退到实时截图）。
+        """
+        try:
+            x1, y1, x2, y2 = physical
+            left, top = min(x1, x2), min(y1, y2)
+            right, bottom = max(x1, x2), max(y1, y2)
+            if right <= left or bottom <= top:
+                return None
+            for shade in self._shades:
+                shot = getattr(shade, '_shot', None)
+                if shot is None or shot.isNull():
+                    continue
+                # 该屏是否覆盖选区左上角
+                origin = getattr(shade, '_phys_origin', (0, 0))
+                sx = int(round(left - origin[0]))
+                sy = int(round(top - origin[1]))
+                w = int(round(right - left))
+                h = int(round(bottom - top))
+                if sx < 0 or sy < 0 or sx + w > shot.width() or sy + h > shot.height():
+                    continue
+                cropped = shot.copy(sx, sy, w, h)
+                if cropped.isNull():
+                    continue
+                return _qpixmap_to_pil(cropped)
+        except Exception as e:  # noqa: BLE001
+            print(f"[框选] 复用框选期间画面失败（将回退实时截图）: {e}")
+        return None
 
     def _hide_shades(self):
         """隐藏遮罩（不销毁），让循环退出后画面立刻恢复。"""
@@ -370,6 +478,11 @@ class QtRegionSelector(QWidget):
         # utils.screenshot.grab_region 需要 bbox (x1, y1, x2, y2) 物理像素，
         # 用原始按下/松开点计算，避免 QRect 含端点带来的 1px 偏差。
         self._result = (int(x1), int(y1), int(x2), int(y2))
+        # 立刻从「框选期间抓好的原图」裁出选区（KB-SEL-007）。
+        # 必须在 _close_shades() 之前做——遮罩一销毁，原图就没了。
+        # 这一步保证「用户看到的是哪帧，识别的就是哪帧」：
+        # 下拉框/弹窗在松手瞬间可能已经消失，实时再截就截不到了。
+        self._result_image = self._grab_result_image(self._result)
         self._press_physical = None
         self._current_physical = None
         self.region_selected.emit(self._result)

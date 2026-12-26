@@ -15,6 +15,8 @@
   /* 快速连点保护：只让最后一次切页落地 */
   let navToken = 0;
   let leaveTimer = null;
+  /* 合并同一帧内的多次重绘请求（见 requestRefresh） */
+  let refreshPending = false;
 
   function reduceMotion() {
     return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
@@ -49,20 +51,27 @@
     return { down: down, up: up };
   }
 
-  /* 按视觉 Y 从上到下分组成行（同一排 top 差 < 24px 为一行）。 */
+  /* 按视觉 Y 从上到下分组成行（同一排 top 差 < 24px 为一行）。
+     **只读一次布局**（KB-PERF-028）：原实现里排序比较器每次比较都调
+     2 次 `getBoundingClientRect()`，之后又对每个元素再取一次——
+     n 个元素会触发 O(n log n) 次**强制同步布局**（每次都紧跟
+     `content.innerHTML = ...` 之后，正是布局最脏的时候）。
+     现在先把 top 取进数组再排序，全部复用同一批数值。 */
   function groupRows(items) {
-    const sorted = items.slice().sort(function (a, b) {
-      return a.getBoundingClientRect().top - b.getBoundingClientRect().top;
+    const measured = items.map(function (el) {
+      return { el: el, top: el.getBoundingClientRect().top };
+    });
+    measured.sort(function (a, b) {
+      return a.top - b.top;
     });
     const rows = [];
     let lastTop = -Infinity;
-    sorted.forEach(function (el) {
-      const top = el.getBoundingClientRect().top;
-      if (rows.length === 0 || top - lastTop > 24) {
+    measured.forEach(function (item) {
+      if (rows.length === 0 || item.top - lastTop > 24) {
         rows.push([]);
-        lastTop = top;
+        lastTop = item.top;
       }
-      rows[rows.length - 1].push(el);
+      rows[rows.length - 1].push(item.el);
     });
     return rows;
   }
@@ -288,6 +297,27 @@
       disposeCurrent();
       commit(current, page, false);
       if (scroller) scroller.scrollTop = top;
+    },
+
+    /* 合并同一轮事件里的多次重绘请求（KB-PERF-024）。
+       后端一个动作会连发多条推送（一次「启动」= 4 条 region-changed +
+       3 条 scan-state），而旧代码每条都直接调 refresh()，
+       于是一次点击要整页重建 **7 次**（innerHTML 解析 + 强制布局 + nav.page IPC）。
+
+       改用 requestAnimationFrame 合并：同一帧内无论来多少条，
+       只在下一帧重绘一次。语义与 refresh() 完全一致，只是延后到帧边界。 */
+    requestRefresh: function () {
+      if (refreshPending) return;
+      refreshPending = true;
+      const run = function () {
+        refreshPending = false;
+        if (A.router.current()) A.router.refresh();
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(run);
+      } else {
+        setTimeout(run, 16);
+      }
     },
   };
 

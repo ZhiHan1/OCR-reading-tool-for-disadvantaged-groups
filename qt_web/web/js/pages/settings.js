@@ -17,6 +17,12 @@
     return s[key] != null ? s[key] : dft;
   }
 
+  function deviceHint(value) {
+    return value === "cpu"
+      ? "当前使用 CPU 推理；有可用 NVIDIA 显卡时可切到 GPU 提速。"
+      : "已选择 GPU 推理，大区域识别更快。";
+  }
+
   /* 保存提示 */
   function flash(text, ok) {
     A.bridge.emit("toast", { text: text, ok: ok !== false });
@@ -51,10 +57,20 @@
     }).catch(function (err) { flash('保存失败：' + err.message, false); });
   }
 
+  /* 数值/滑块类设置的防抖间隔。
+     拖动一次音量滑杆（0~100）会触发几十~100 次 input，而每次 set_config
+     后端都要：2 次 deepcopy → validate_config → config.save()（整份 YAML +
+     os.fsync + replace）→ reload_config（再读一次盘）→ 推送整份配置。
+     不去抖等于拖动一次写盘上百遍（注释早就写着“带防抖”，实现里没有）。
+     300ms 是折中：手感上察觉不到延迟，又能把上百次合并成个位数。 */
+  const INPUT_DEBOUNCE_MS = 300;
+
   function bindImmediate(el, action, payload) {
     if (!el) return;
     let last = el.value;
-    const send = function () {
+    let timer = null;
+    const flush = function () {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
       if (el.value === last || el.value.trim() === '') return;
       const data = payload(el.value);
       if (typeof data.value === 'number' && !Number.isFinite(data.value)) return;
@@ -63,8 +79,16 @@
         if (res && !res.ok) last = null;
       });
     };
-    A.on(el, 'input', send);
-    A.on(el, 'change', send);
+    // input：连续输入/拖动 → 防抖，只有停下来才落盘
+    A.on(el, 'input', function () {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(flush, INPUT_DEBOUNCE_MS);
+    });
+    // change：松手/失焦 → 立即落盘（保证最后一次值一定生效，不受防抖影响）
+    A.on(el, 'change', function () {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      flush();
+    });
   }
 
   function configResult(res, success) {
@@ -137,20 +161,18 @@
       C.subsec("🎛️", "功能开关", switches) +
       C.subsec(
         "🔀",
-        "队列模式",
+        "队列模式 " + C.info("功能3 / 漫画 / 游戏模式始终使用队列模式（不打断）", "队列模式说明"),
         queue,
         "关闭队列模式后，新的朗读请求会立即打断当前正在进行的朗读"
       ) +
-      C.hintInline("💡 功能3 / 漫画 / 游戏模式始终使用队列模式（不打断）", "margin-top:6px") +
       C.subsec(
         "🔄",
-        "去重设置（仅功能3）",
-        C.inputRow("功能3 冷却时间（秒）", ocr("func3", "repeat_cooldown", 3.0), 100, { id: "set-f3-cooldown" }),
-        "功能1 / 功能2 为手动触发的一次性朗读，不走去重，点击即朗读"
+        "去重设置（仅功能3） " + C.info("功能1 / 功能2 为手动触发的一次性朗读，不走去重，点击即朗读", "去重设置说明"),
+        C.inputRow("功能3 冷却时间（秒）", ocr("func3", "repeat_cooldown", 3.0), 100, { id: "set-f3-cooldown" })
       ) +
       C.subsec(
         "🎯",
-        "功能3 相似度检测",
+        "功能3 相似度检测 " + C.info("相似度阈值只对 11 字以上的文本生效；10 字以内固定按 0.75 判定，不受此滑块影响", "相似度检测说明"),
         C.sliderRow(
           "相似度阈值",
           70,
@@ -160,36 +182,29 @@
           { id: "set-f3-sim", dec: true }
         ) +
           C.inputRow("确认帧数（1-10）", ocr("func3", "stable_frames", 2), 100, { id: "set-f3-frames" }) +
-          C.inputRow("短句即读字数阈值（0-10）", ocr("func3", "short_text_max_len", 2), 100, { id: "set-f3-short" }),
-        "相似度阈值只对 11 字以上的文本生效；10 字以内固定按 0.75 判定，不受此滑块影响"
+          C.inputRow("短句即读字数阈值（0-10）", ocr("func3", "short_text_max_len", 2), 100, { id: "set-f3-short" })
       ) +
       C.subsec(
         "📖",
-        "漫画模式设置",
+        "漫画模式设置 " + C.info("手动下滑页面时，只朗读最新出现的新增文字（滚动中间态会被过滤）", "漫画模式设置说明"),
         C.inputRow("扫描间隔（秒）", ocr("manga_mode", "scan_interval", 0.4), 100, { id: "set-manga-interval" }) +
           C.inputRow("确认帧数（1-10）", ocr("manga_mode", "stable_frames", 2), 100, { id: "set-manga-frames" }) +
-          C.inputRow("历史记录数量（1-20）", ocr("manga_mode", "history_size", 6), 100, { id: "set-manga-history" }),
-        "手动下滑页面时，只朗读最新出现的新增文字（滚动中间态会被过滤）"
+          C.inputRow("历史记录数量（1-20）", ocr("manga_mode", "history_size", 6), 100, { id: "set-manga-history" })
       ) +
       C.subsec(
         "🎮",
-        "游戏模式设置",
+        "游戏模式设置 " + C.info("等待打字机式文字输出结束后再朗读整句，避免读一半", "游戏模式设置说明"),
         C.inputRow("扫描间隔（秒）", ocr("game_mode", "scan_interval", 0.3), 100, { id: "set-game-interval" }) +
           C.inputRow("确认帧数（1-10）", ocr("game_mode", "stable_frames", 2), 100, { id: "set-game-frames" }) +
-          C.inputRow("历史记录数量（1-20）", ocr("game_mode", "history_size", 5), 100, { id: "set-game-history" }),
-        "等待打字机式文字输出结束后再朗读整句，避免读一半"
+          C.inputRow("历史记录数量（1-20）", ocr("game_mode", "history_size", 5), 100, { id: "set-game-history" })
       ) +
       C.subsec(
         "⚡",
-        "推理设备",
-        C.field("计算设备", '<select class="select" id="set-device" style="flex:1">' + deviceOptions + "</select>") +
-          C.hintInline(
-            device === "cpu"
-              ? "ℹ️ 当前使用 CPU 推理；有可用 NVIDIA 显卡时可切到 GPU 提速。"
-              : "ℹ️ 已选择 GPU 推理，大区域识别更快。",
-            "margin-top:4px"
-          ),
-        "选择文字识别（OCR）使用的计算设备：CPU 兼容性最好，GPU 在大区域识别时更快"
+        "推理设备 " + C.info("选择文字识别（OCR）使用的计算设备：CPU 兼容性最好，GPU 在大区域识别时更快", "推理设备说明"),
+        C.field(
+          "计算设备 " + C.info(deviceHint(device), "计算设备状态说明", { id: "set-device-hint" }),
+          '<select class="select" id="set-device" style="flex:1">' + deviceOptions + "</select>"
+        )
       )
     );
   }
@@ -241,7 +256,11 @@
       });
 
       const dev = A.qs("#set-device", root);
-      A.on(dev, 'change', function () { applySetting('set_config', {section:'ocr',key:'device',value:dev.value}); });
+      A.on(dev, 'change', function () {
+        applySetting('set_config', {section:'ocr',key:'device',value:dev.value});
+        const tip = A.qs('#set-device-hint', root);
+        if (tip) tip.dataset.tip = deviceHint(dev.value);
+      });
   }
 
   /* ============================================================
@@ -256,12 +275,19 @@
     });
   }
 
+  function voiceSourceTip(isEdge) {
+    return isEdge
+      ? "需要联网，首次合成稍有延迟；失败会自动回退到本机语音"
+      : "使用系统已安装的语音，无需联网";
+  }
+
   function renderVoice() {
     const t = A.state.tts || {};
     const isEdge = (t.backend || "sapi") === "edge";
 
     const sourceSel = C.field(
-      "语音来源",
+      "语音来源 " +
+        C.info(voiceSourceTip(isEdge), "语音来源说明", { id: "vs-source-tip" }),
       '<select class="select" id="vs-source" style="flex:1">' +
         '<option' + (isEdge ? " selected" : "") + ">" + A.esc(A.TEXT.sourceEdge) + "</option>" +
         '<option' + (!isEdge ? " selected" : "") + ">" + A.esc(A.TEXT.sourceSapi) + "</option>" +
@@ -290,7 +316,6 @@
           "</select>"
       ) +
       C.field("选择语音", '<select class="select" id="vs-sapi-voice" style="flex:1">' + sapiOptions("全部", t.voice_name) + "</select>") +
-      '<div class="subsec-hint" style="margin:-4px 0 6px 162px">使用系统已安装的语音，无需联网</div>' +
       "</div>";
 
     const edgeBox =
@@ -314,9 +339,9 @@
             '<input class="select" id="vs-test-text" style="flex:1;min-width:0" value="' +
               A.esc(t.test_text || "你好，这是语音测试，今天的天气非常不错。") +
               '">' +
-              C.btn("🔊 测试", { tone: "primary", size: "sm", id: "vs-test-btn" })
-          ),
-        "选择语音后会立即生效，可以点击测试按钮试听"
+              C.btn("🔊 测试", { tone: "primary", size: "sm", id: "vs-test-btn" }) +
+              C.info("选择语音后会立即生效，可以点击测试按钮试听", "测试按钮说明")
+          )
       )
     );
   }
@@ -357,6 +382,8 @@
       const isEdge = String(src.value).indexOf("Edge") >= 0;
       A.qs("#vs-sapi", root).style.display = isEdge ? "none" : "";
       A.qs("#vs-edge", root).style.display = isEdge ? "" : "none";
+      const srcTip = A.qs("#vs-source-tip", root);
+      if (srcTip) srcTip.dataset.tip = voiceSourceTip(isEdge);
       A.bridge.call("set_config", { section: "tts", key: "backend", value: isEdge ? "edge" : "sapi" });
     }
 
@@ -382,8 +409,12 @@
 
     A.on(A.qs("#vs-test-btn", root), "click", function () {
       const text = A.qs("#vs-test-text", root).value.trim() || "你好，这是语音测试。";
-      A.bridge.call("speak", { text: text });
-      flash("🔊 正在试听", true);
+      A.bridge.call("speak", { text: text }).then(function (res) {
+        if (res && res.ok === false) flash("❌ 试听失败：" + (res.error || "未知原因"), false);
+        else flash("🔊 正在试听", true);
+      }).catch(function (err) {
+        flash("❌ 试听失败：" + String((err && err.message) || err), false);
+      });
     });
 
     /* 音色 / 语速 / 音量：旧 UI 是「拖动即生效」（滑块 command → update_settings），
@@ -533,23 +564,17 @@
     return (
       C.subsec(
         "🤖",
-        "翻译模型",
-        modelNav + localPanel + onlinePanel + C.hintInline("", { id: "model-hint", style: "margin-top:12px" }),
-        "本地 GGUF 模型与在线翻译服务二选一，点上方按钮切换"
+        "翻译模型 " + C.info("本地 GGUF 模型与在线翻译服务二选一，点上方按钮切换", "翻译模型说明"),
+        modelNav + localPanel + onlinePanel + C.hintInline("", { id: "model-hint", style: "margin-top:12px" })
       ) +
       C.subsec("🌍", "语言设置", langRows, "仅用于 OCR 识别后的自动翻译（翻译页面有独立的语言选择）") +
-      C.subsec("🔗", "OCR 翻译集成", integRows, "设置各功能识别出的文字是否自动翻译")
+      C.subsec("🔗", "OCR 翻译集成 " + C.info("设置各功能识别出的文字是否自动翻译", "OCR 翻译集成说明"), integRows)
     );
   }
 
-  const LANG_CODES = { 自动检测: "auto", 英语: "en", 中文: "zh", 日语: "ja", 韩语: "ko", 法语: "fr", 德语: "de", 西班牙语: "es", 俄语: "ru" };
-
-  function langName(code) {
-    const hit = Object.keys(LANG_CODES).filter(function (k) {
-      return LANG_CODES[k] === code;
-    });
-    return hit.length ? hit[0] : "自动检测";
-  }
+  /* 语言代码表统一放在 ui/components.js（KB-PERF-030）。
+     原来自带一份 LANG_CODES，与 translate.js 的 CODES 是同一张表的两份副本。 */
+  const langName = A.components.langName;
 
   function mountTrans(root) {
     const navLocal = A.qs("#model-nav-local", root);
@@ -598,6 +623,51 @@
       if (!localSel.isConnected) return;
       A.state.models = msg.models;
       refreshModelLists();
+    });
+
+    /* 设备探测是后台预热的（KB-PERF-031）：首次 probe 要 ~332 ms，
+       放主线程会卡界面。预热完成后后端推这个事件，这里只刷新下拉框选项，
+       不动用户当前选择。 */
+    A.bridge.on('ocr-devices', function (msg) {
+      const sel = A.qs('#set-device', root);
+      if (!sel || !msg || !Array.isArray(msg.devices)) return;
+      if (!sel.isConnected) return;
+      const current = sel.value;
+      sel.innerHTML = msg.devices
+        .map(function (d) {
+          return '<option value="' + A.esc(d.value) + '">' + A.esc(d.label || d.value) + "</option>";
+        })
+        .join("");
+      // 保持用户已选中的设备；若该设备已不可用则回落到 CPU
+      const stillThere = msg.devices.some(function (d) { return d.value === current; });
+      sel.value = stillThere ? current : "cpu";
+      const devTip = A.qs('#set-device-hint', root);
+      if (devTip) devTip.dataset.tip = deviceHint(sel.value);
+      if (A.state.ocr) {
+        A.state.ocr.devices = msg.devices;
+        A.state.ocr.device = sel.value;
+      }
+    });
+
+    /* 「测试连接」的异步结果（后端在后台线程跑，避免主线程阻塞 20 秒）。
+       两个入口都要接：在线服务商列表的 #online-msg 与新增弹窗的 #om-test-msg。 */
+    A.bridge.on('online-test-result', function (msg) {
+      const slots = [
+        { el: A.qs('#online-msg', root), copy: A.qs('#online-copy', root) },
+        { el: A.qs('#om-test-msg', root), copy: null }
+      ];
+      slots.forEach(function (slot) {
+        if (!slot.el || !slot.el.isConnected) return;
+        if (msg.ok) {
+          C.paintStatus(slot.el, '✅ ' + (msg.message || '连接成功'), 'ok');
+        } else {
+          C.paintStatus(slot.el, '❌ ' + (msg.error || '连接失败'), 'err');
+          if (slot.copy) {
+            slot.copy.disabled = false;
+            slot.copy.dataset.msg = slot.el.textContent;
+          }
+        }
+      });
     });
 
     function syncNav() {
@@ -709,8 +779,9 @@
        打断 —— 之前 #local-hint 因为没渲染出 id 而拿到 null，正好把删除/禁用后的
        整段刷新逻辑吞掉，表现就是「删不掉、下拉框不更新、按钮卡死」。 */
     function setText(sel, text) {
-      const el = A.qs(sel, root);
-      if (el) el.textContent = text;
+      /* 委托给模块级 setTextIn（KB-PERF-034）：保留本作用域的便捷签名，
+         实现只留一份，避免再出现「另一个作用域调不到」的历史缺陷。 */
+      setTextIn(root, sel, text);
     }
 
     A.on(applyBtn, "click", function () {
@@ -778,15 +849,16 @@
     A.on(A.qs("#online-test", root), "click", function () {
       const msg = A.qs("#online-msg", root);
       if (!msg) return;
-      msg.style.color = "";
-      msg.textContent = "正在测试连接…";
+      /* 上色统一走 C.paintStatus（KB-PERF-030），不再内联写 style.color */
+      C.paintStatus(msg, "正在测试连接…（耗时可长，界面不会卡住）", "");
       A.bridge.call("test_online_model", { name: onlineSel.value }).then(function (res) {
+        /* 后端已改为后台执行：成功时返回 {ok:true, pending:true}，
+           真正的结果经 online-test-result 事件推回（见 mountTrans 的订阅）。 */
+        if (res && res.ok && res.pending) return;
         if (res && res.ok) {
-          msg.style.color = "var(--ink-green)";
-          msg.textContent = "✅ " + (res.message || "连接成功");
+          C.paintStatus(msg, "✅ " + (res.message || "连接成功"), "ok");
         } else {
-          msg.style.color = "var(--ink-rose)";
-          msg.textContent = "❌ " + ((res && res.error) || "连接失败");
+          C.paintStatus(msg, "❌ " + ((res && res.error) || "连接失败"), "err");
           A.qs("#online-copy", root).disabled = false;
           A.qs("#online-copy", root).dataset.msg = msg.textContent;
         }
@@ -821,7 +893,16 @@
 
     [['#trans-source','source_lang','auto'],['#trans-target','target_lang','zh']].forEach(function (item) {
       const el = A.qs(item[0],root);
-      A.on(el,'change',function () { applySetting('set_config',{section:'translation',key:item[1],value:LANG_CODES[el.value] || item[2]}); });
+      A.on(el,'change',function () {
+        /* 语言码表走共享实现（KB-PERF-030/033）：原来这里直接读 LANG_CODES，
+           而那张表已移到 ui/components.js——残留引用会抛 ReferenceError，
+           表现为「改了语言没反应」。 */
+        applySetting('set_config',{
+          section:'translation',
+          key:item[1],
+          value:C.langCode(el.value) || item[2],
+        });
+      });
     });
 
     syncNav();
@@ -916,7 +997,9 @@
         C.field("密钥 Secret", '<input class="select" type="password" id="om-secret" style="flex:1;min-width:0">') +
         C.field("区域 Region", '<input class="select" id="om-region" style="flex:1;min-width:0" value="eastasia">') +
         '<div id="om-adv">' +
-        '<div class="subsec-hint" style="margin:12px 0 6px">请求体模板（占位符：{text} {source_lang} {target_lang} {api_key} {model} {prompt}）</div>' +
+        '<div class="subsec-hint" style="margin:12px 0 6px">请求体模板 ' +
+          C.info("占位符：{text} {source_lang} {target_lang} {api_key} {model} {prompt}", "请求体模板占位符说明") +
+          "</div>" +
         '<textarea class="ta" id="om-body" style="height:88px">{"model": "{model}", "messages": [{"role": "user", "content": "{prompt}"}]}</textarea>' +
         C.field("响应提取路径", '<input class="select" id="om-resp" style="flex:1;min-width:0" value="choices.0.message.content">') +
         "</div>" +
@@ -982,15 +1065,14 @@
 
     A.on(A.qs("#om-test", box), "click", function () {
       const msg = A.qs("#om-test-msg", box);
-      msg.style.color = "";
-      msg.textContent = "正在测试连接…";
+      C.paintStatus(msg, "正在测试连接…（耗时可长，界面不会卡住）", "");
       A.bridge.call("test_online_config", collect()).then(function (res) {
+        /* 同 #online-test：后台执行，结果经 online-test-result 事件推回 */
+        if (res && res.ok && res.pending) return;
         if (res && res.ok) {
-          msg.style.color = "var(--ink-green)";
-          msg.textContent = "✅ " + (res.message || "连接成功");
+          C.paintStatus(msg, "✅ " + (res.message || "连接成功"), "ok");
         } else {
-          msg.style.color = "var(--ink-rose)";
-          msg.textContent = "❌ " + ((res && res.error) || "连接失败");
+          C.paintStatus(msg, "❌ " + ((res && res.error) || "连接失败"), "err");
         }
       });
     });
@@ -1017,18 +1099,29 @@
     return (
       C.subsec(
         "🔍",
-        "识别设置",
+        "识别设置 " + C.info("控制功能1 / 功能2 识别后的剪贴板复制与朗读行为", "识别设置说明"),
         '<div class="subsec-title" style="color:var(--ink-cyan);margin-top:10px">功能1 · 框选朗读</div>' +
-          C.switchRow("剪贴板复制", r.func1_copy === true, { key: "recog_func1_copy" }) +
-          C.hintInline("开启后，功能1 识别到的原文自动复制到系统剪贴板", "margin:-4px 0 8px 0") +
-          C.switchRow("朗读原文", r.func1_read !== false, { key: "recog_func1_read" }) +
-          C.hintInline("关闭后，功能1 识别结果只复制/显示，不朗读（含译文）", "margin:-4px 0 8px 0") +
+          C.switchRow(
+            "剪贴板复制 " + C.info("开启后，功能1 识别到的原文自动复制到系统剪贴板", "剪贴板复制说明"),
+            r.func1_copy === true,
+            { key: "recog_func1_copy" }
+          ) +
+          C.switchRow(
+            "朗读原文 " + C.info("关闭后，功能1 识别结果只复制/显示，不朗读（含译文）", "朗读原文说明"),
+            r.func1_read !== false,
+            { key: "recog_func1_read" }
+          ) +
           '<div class="subsec-title" style="color:var(--ink-cyan);margin-top:10px">功能2 · 固定区域朗读</div>' +
-          C.switchRow("剪贴板复制", r.func2_copy === true, { key: "recog_func2_copy" }) +
-          C.hintInline("开启后，功能2 识别到的原文自动复制到系统剪贴板", "margin:-4px 0 8px 0") +
-          C.switchRow("朗读原文", r.func2_read !== false, { key: "recog_func2_read" }) +
-          C.hintInline("关闭后，功能2 识别结果只复制/显示，不朗读（含译文）", "margin:-4px 0 8px 0"),
-        "控制功能1 / 功能2 识别后的剪贴板复制与朗读行为"
+          C.switchRow(
+            "剪贴板复制 " + C.info("开启后，功能2 识别到的原文自动复制到系统剪贴板", "剪贴板复制说明"),
+            r.func2_copy === true,
+            { key: "recog_func2_copy" }
+          ) +
+          C.switchRow(
+            "朗读原文 " + C.info("关闭后，功能2 识别结果只复制/显示，不朗读（含译文）", "朗读原文说明"),
+            r.func2_read !== false,
+            { key: "recog_func2_read" }
+          )
       )
     );
   }
@@ -1048,11 +1141,27 @@
      ============================================================ */
   let hotwordCache = { hotwords: [], candidates: [] };
 
+  /* 按选择器设置某块区域里的元素文本（KB-PERF-034）。
+     **为什么需要模块级版本**：原来 `setText` 只定义在 `mountTrans` 内部，
+     而 `refreshHotwords` / `bindCandidateButtons` / `mountHotwords` 都在
+     **其它作用域**里调用它 → `ReferenceError: setText is not defined`。
+     后果：个人词库页的「共 N 条」计数、保存/导入/导出/加入/忽略的
+     结果提示全都静默失效（成功没反馈、失败也没提示）。
+     这是既有缺陷（git diff 确认与本次重构无关），顺手修掉。 */
+  function setTextIn(rootEl, sel, text) {
+    const el = A.qs(sel, rootEl || document);
+    if (el) el.textContent = text;
+  }
+
   function renderHotwords() {
     return (
       C.subsec(
         "📚",
-        "正式词表",
+        "正式词表 " +
+          C.info(
+            "这些词在每次识别后自动纠错。两字词（如 TP1）建议写成「错误=正确」显式映射；三字以上才参与拼音模糊纠错",
+            "正式词表说明"
+          ),
         '<textarea class="ta" id="hw-list" style="height:150px" ' +
           'placeholder="每行一条。写成「错词=正确词」可强制替换，例如：音机铜=阴极铜"></textarea>' +
           '<div class="row mt-4">' +
@@ -1062,15 +1171,12 @@
           '<span style="flex:1"></span>' +
           C.hintInline("", { id: "hw-msg" }) +
           "</div>" +
-          '<div class="hint-inline" id="hw-count"></div>' +
-          C.hintInline("💡 两字词（如 TP1）建议写成「错误=正确」显式映射；三字以上才参与拼音模糊纠错", "margin-top:6px"),
-        "这些词在每次识别后自动纠错"
+          '<div class="hint-inline" id="hw-count"></div>'
       ) +
       C.subsec(
         "🧠",
-        "候选词（待确认）",
-        '<div id="hw-candidates"></div>',
-        "从你修改识别结果时自动学习，确认后才会并入正式词表"
+        "候选词（待确认） " + C.info("从你修改识别结果时自动学习，确认后才会并入正式词表", "候选词说明"),
+        '<div id="hw-candidates"></div>'
       )
     );
   }
@@ -1103,7 +1209,7 @@
       const box = A.qs("#hw-candidates", root);
       if (box) box.innerHTML = renderCandidateList(res.candidates);
       bindCandidateButtons(box, root);
-      setText("#hw-count", "共 " + (res.hotwords || []).length + " 条");
+      setTextIn(root, "#hw-count", "共 " + (res.hotwords || []).length + " 条");
     });
   }
 
@@ -1113,7 +1219,7 @@
       btn.addEventListener("click", function () {
         const right = btn.closest(".field").dataset.right;
         A.bridge.call("hotwords_accept", { rights: [right] }).then(function (res) {
-          if (res && res.ok) setText("#hw-msg", res.message || "已加入");
+          if (res && res.ok) setTextIn(root, "#hw-msg", res.message || "已加入");
           refreshHotwords(root);
         });
       });
@@ -1122,7 +1228,7 @@
       btn.addEventListener("click", function () {
         const right = btn.closest(".field").dataset.right;
         A.bridge.call("hotwords_dismiss", { rights: [right] }).then(function (res) {
-          if (res && res.ok) setText("#hw-msg", res.message || "已忽略");
+          if (res && res.ok) setTextIn(root, "#hw-msg", res.message || "已忽略");
           refreshHotwords(root);
         });
       });
@@ -1138,7 +1244,7 @@
         .map(function (s) { return s.trim(); })
         .filter(function (s) { return s; });
       A.bridge.call("hotwords_save", { hotwords: words }).then(function (res) {
-        setText("#hw-msg", (res && res.message) || (res && res.error) || "保存失败");
+        setTextIn(root, "#hw-msg", (res && res.message) || (res && res.error) || "保存失败");
         refreshHotwords(root);
       });
     });
@@ -1147,15 +1253,15 @@
       /* 导入即并入：把文本框内容和现有词表一起提交，由后端去重合并 */
       const listEl = A.qs("#hw-list", root);
       A.bridge.call("hotwords_add", { text: listEl.value }).then(function (res) {
-        setText("#hw-msg", (res && res.message) || (res && res.error) || "导入失败");
+        setTextIn(root, "#hw-msg", (res && res.message) || (res && res.error) || "导入失败");
         refreshHotwords(root);
       });
     });
 
     A.on(A.qs("#hw-export", root), "click", function () {
       A.bridge.call("hotwords_export", {}).then(function (res) {
-        if (res && res.ok) setText("#hw-msg", "已导出到 " + (res.path || ""));
-        else setText("#hw-msg", (res && res.error) || "导出失败");
+        if (res && res.ok) setTextIn(root, "#hw-msg", "已导出到 " + (res.path || ""));
+        else setTextIn(root, "#hw-msg", (res && res.error) || "导出失败");
       });
     });
   }
@@ -1184,9 +1290,10 @@
       C.subsec(
         "🧊",
         "窗口效果",
-        '<div class="field"><span class="field-label">毛玻璃效果</span>' +
-          '<div class="field-ctl"><div class="switch' + (frost ? " on" : "") + '" id="frost-switch"></div></div></div>' +
-          C.hintInline("💡 开启后卡片会模糊底层的光球与背景，呈现通透的磨砂质感", "margin-top:4px"),
+        '<div class="field"><span class="field-label">毛玻璃效果 ' +
+          C.info("开启后卡片会模糊底层的光球与背景，呈现通透的磨砂质感", "毛玻璃效果说明") +
+          '</span>' +
+          '<div class="field-ctl"><div class="switch' + (frost ? " on" : "") + '" id="frost-switch"></div></div></div>',
         ""
       )
     );
@@ -1220,6 +1327,7 @@
         row.style.cursor = "pointer";
         row.addEventListener("click", function (e) {
           if (e.target === fs || fs.contains(e.target)) return; // 点开关本体，已由开关处理
+          if (e.target && e.target.closest && e.target.closest(".info-btn")) return; // 点说明图标不应顺带切换
           fs.click();
         });
       }
@@ -1282,6 +1390,15 @@
       track.style.width = "100%";
       body.appendChild(track);
 
+      /* 窗格缓存（KB-PERF-034）。
+     原来每次切页签都重建「旧标签到新标签之间」的全部 pane：
+     `track.innerHTML = ""` 然后 `order.forEach(makePane)`。
+     从 0 切到 6 就是 **7 次 render + bindCommon + mount**，而 mount 里还有
+     `A.bridge.on(...)` 订阅——作用域是**页面级**（router 提交时创建的），
+     不是 pane 级，所以每切一次就多累积一个订阅，旧闭包还扣着已脱离的 DOM。
+     现在 pane 建一次就存进缓存，之后只是重新摆进轨道。 */
+      const paneCache = new Map();
+
       function makePane(tabKey) {
         const def = TABS.filter(function (t) { return t.key === tabKey; })[0];
         const pane = document.createElement("div");
@@ -1301,8 +1418,18 @@
         return pane;
       }
 
+      /** 取窗格：命中缓存就复用，否则新建并缓存。 */
+      function getPane(tabKey) {
+        let pane = paneCache.get(tabKey);
+        if (!pane) {
+          pane = makePane(tabKey);
+          paneCache.set(tabKey, pane);
+        }
+        return pane;
+      }
+
       /* 首次：直接放第一个标签的 pane，不滚动 */
-      track.appendChild(makePane(TABS[0].key));
+      track.appendChild(getPane(TABS[0].key));
 
       function showTab(tabKey, newIdx, oldIdx) {
         activeKey = tabKey;
@@ -1333,9 +1460,16 @@
         const fromIdx = oldIdx - lo;
         const toIdx = newIdx - lo;
 
+        /* 先清空轨道（节点仍在 paneCache 里，不会丢），再按顺序摆回去。
+           appendChild 会自动把节点从旧父级移走，所以无需手动 detach。 */
         track.innerHTML = "";
         order.forEach(function (key) {
-          track.appendChild(makePane(key));
+          const pane = getPane(key);
+          /* 每次摆进轨道都要重置上一次遗留的模糊/透明度，
+             否则复用的中间页会一直糊着。 */
+          pane.style.filter = "";
+          pane.style.opacity = "";
+          track.appendChild(pane);
         });
 
         /* 中间掠过的 pane 加轻微模糊：首尾（当前页/目标页）保持清晰，
@@ -1363,10 +1497,22 @@
         );
         anim.onfinish = function () {
           /* 先在动画还覆盖着视口时提交 DOM（只留目标 pane 并归零），
-             再 cancel；顺序反了会露出「旧页归零」的一帧。 */
+             再 cancel；顺序反了会露出「旧页归零」的一帧。
+
+             ⚠ 不能用 `track.innerHTML = ""` 清空：pane 现在是缓存复用的，
+             innerHTML 清空会让 DOM 节点被丢弃，而 paneCache 里还留着
+             指向它们的引用——再次进入时 appendChild 的是「已脱离且内容还在」
+             的节点，看似能用，但列表里其它 pane 的引用会变成孤儿。
+             改成逐个 removeChild，节点仍由 paneCache 持有。 */
           const target = track.children[toIdx];
-          track.innerHTML = "";
-          if (target) track.appendChild(target);
+          Array.prototype.slice.call(track.children).forEach(function (c) {
+            if (c !== target && c.parentNode === track) track.removeChild(c);
+          });
+          if (target) {
+            /* 目标页必须清晰（它可能就是上一轮的中间页，带着模糊） */
+            target.style.filter = "";
+            target.style.opacity = "";
+          }
           track.style.transform = "none";
           track.style.willChange = "";
           anim.cancel();

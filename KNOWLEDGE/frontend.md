@@ -229,3 +229,70 @@ body .selectable { -webkit-user-select: text; -moz-user-select: text; user-selec
 > ⚠️ 教训：探针失败时**先怀疑探针本身**，不要急着改业务代码。
 > 这次业务代码一次就写对了（`readOnly` / `editing` 类 / 按钮文案全对），
 > 是探针的写法问题浪费了时间。
+
+### 11.2 结果框保选区 / 条件滚动 / 复制反馈（2026-12-23，P2）
+
+- `asr-result` 追加文本前记录 `document.activeElement === output`、`selectionStart/End`、
+  `scrollTop` 与 `atBottom = scrollHeight - scrollTop - clientHeight <= 2`；
+  整串重设 `value` 后：有焦点则 `setSelectionRange(原起点, 原终点)`；仅 `atBottom`
+  时 `scrollTop = scrollHeight`，否则恢复 `prevTop`（看历史时不被踢到底）。
+- `setEditing()` 的 `output.focus({preventScroll: true})`：切编辑不跳页面、不改选区。
+- 复制结果：结果卡按钮行下方加 `#asr-copy-msg`（`role="status"`）；空内容/失败
+  （`ok:false` 或 `.catch`）都如实提示「❌ 复制失败：原因」，不再用
+  `output.select() + document.execCommand("copy")` 假成功兜底。
+- `#asr-copy` 开关回写 `A.state.asr.copy_to_clipboard`；设置页「试听」检查 `speak`
+  的 `res.ok === false` 并提示失败。
+- 版本号：改 JS/CSS 后 `index.html` 24 处 `?v=` 统一为 **`?v=20261223a`**（P3 起为 `20261223b`，见 §11.3）。
+- 守门测试：`tests/test_voice_caret_copy.py`；真实探针 `tools/probe_voice_result.py`；
+  反向验证 `tools/reverse_check_voice_result.py`。
+- 探针启动坑：只轮询 `window.APP.router` 存在不够——启动瞬间它已在、但
+  `A.router.current()` 仍为 `null`，此时导航会被随后完成的首次路由覆盖回首页
+  （表现为「找不到 `#asr-output`」）。应等 `A.router.current()` 非空再导航，
+  并在导航后确认目标节点存在、缺失则重试一次。
+
+### 11.3 自绘 tooltip：说明进 ⓘ、状态与后果仍常显（2026-12-23，P3）
+
+- 机制在 `ui/components.js`：`A.components.info(text, label, o)` 渲染真实可聚焦按钮
+  `<button type="button" class="info-btn" data-tip="…" aria-label="…">ⓘ</button>`；
+  `A.components.bindTips()` 在 `app.js` 启动时调用一次，事件全部委托在 `document` 上
+  （router / modal 会整块替换 innerHTML，不能逐按钮绑）。
+- 浮层 `#tip-pop` 懒创建并挂 `document.body`：`role="tooltip"`、`position:fixed`、
+  `z-index:10000`（高于弹窗 200 与 toast 9999）、`pointer-events:auto`；正文
+  ≥12.5px、`--t1` 文字、`max-width:320px`、`line-height:1.5`、圆角 1px 描边；
+  `prefers-reduced-motion:reduce` 时 `transition:none`。
+- 交互：hover 延迟 400ms、focus 立即显示；`Escape`、`scroll`（capture）、`click`、
+  `page-changed` 隐藏；指针离开触发元素后留 140ms 跨间隙移入浮层（WCAG 1.4.13）；
+  显示文本一律 `textContent = el.dataset.tip`，不长期缓存触发节点（用
+  `[aria-describedby="tip-pop"]` 查询后清除）。
+- 定位：默认在触发按钮下方 8px，放不下且上方空间够时翻到上方，左右夹在视口内
+  8px 边距；`user-select:none` 全局规则不放开。
+- 迁移边界（本轮）：原理/参数/技术说明 → ⓘ（设置页队列/去重/相似度/漫画/游戏/
+  推理设备/计算设备动态说明/语音来源动态说明/测试按钮/翻译模型/OCR 翻译集成/
+  请求体模板占位符/识别设置四项/正式词表/候选词/毛玻璃；语音页麦克风/识别引擎/
+  闲置退出/闲置释放模型；TTS 语音参数/试听与导出/文件名占位符；翻译页删除
+  原文/译文卡说明）。**必须常显**：所有动态状态/错误/反馈（含 `#local-hint`、
+  `#online-msg`、`#model-hint`、`#hw-msg`/`#hw-count`、`#tts-status`、`#tr-status`、
+  `#talk-status`、`#asr-*-status`、`#status-text`、toast、模型缺失 alert、测试连接结果）、
+  弹窗破坏性 desc 与 `confirmReset`、弹窗 note（GGUF 格式）、在线服务 `#om-help`、
+  破坏性后果/使用前提/恢复指引、输入框 placeholder、页面顶部 desc、SectionHead
+  副标题、FuncCard 的 `.func-desc`。
+- 动态 tooltip：`#set-device-hint`（`deviceHint()`，设备下拉 change 与 `ocr-devices`
+  回调同步）、`#vs-source-tip`（`voiceSourceTip()`）、`#asr-engine-info`
+  （`engineCaption()`，change 处理器保留 `sensevoice`/`paraformer_onnx`/`funasr`
+  三档并更新 `dataset.tip`）。
+- 版本号：改 JS/CSS 后 `index.html` 24 处 `?v=` 统一为 **`?v=20261223b`**。
+- 守门测试：`tests/test_tooltip.py`（18 项）；真实探针 `tools/probe_tooltip.py`；
+  反向验证 `tools/reverse_check_tooltip.py`（Escape 分支 / app.js 调用 / 迁移项回退
+  三条均须失败）。
+- 坑：`tools/check_voice_js.py` 仍有预存 `MISS engine 变量赋值`（锚点漂移，与本轮无关）；
+  在线服务弹窗 `#om-adv` 在非自定义预设时隐藏，占位符说明放模板标题旁可见；
+  `tools/render_check_voice_page.py` 的 mock `A.components` 需补 `info`。
+
+---
+
+## 变更记录
+
+- 2026-12-23（P2）：新增 §11.2 记录结果框保选区/条件滚动/复制近处反馈与
+  `?v=20261223a`；同步 `tools/probe_voice_result.py` 的启动等待坑。
+- 2026-12-23（P3）：新增 §11.3 记录自绘 tooltip 机制、说明迁移/常显边界、
+  `?v=20261223b`、探针与反向验证；同步 `tools/reverse_check_voice_result.py` 版本锚点。

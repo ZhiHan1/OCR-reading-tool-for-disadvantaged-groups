@@ -11,8 +11,10 @@
 """
 from typing import Optional
 import threading
+import time
 
 from core.config_manager import get_config
+from controllers import modes as mode_table
 from controllers.func3_controller import Func3Controller
 from controllers.manga_controller import MangaController
 from controllers.game_mode_controller import GameModeController
@@ -178,7 +180,8 @@ class AppController:
     # ==================== 公共操作 ====================
 
     # 后台常驻扫描的控制器（三者互斥，同时只允许一个在跑）
-    SCAN_MODE_ATTRS = ("func3", "manga_mode", "game_mode")
+    # 清单唯一来源：`controllers/modes.py`（KB-PERF-044 D）
+    SCAN_MODE_ATTRS = mode_table.SCAN_MODE_ATTRS
 
     def _built(self, name: str):
         """已构造的控制器；没构造过说明它不可能在运行。"""
@@ -275,11 +278,20 @@ class AppController:
         # 1. 停止所有功能
         self.stop_all()
 
-        # 2. 等待三个扫描线程真正退出（最多各 2 秒）
+        # 2. 等待三个扫描线程真正退出（Q2：共享一个总预算，而不是各 2 秒串行）
+        #
+        # stop_all() 已经给三个线程都发了停止信号；这里若逐个 ``join(2.0)``，
+        # 最坏是 3×2.0=6.0 s，纯属串行浪费。改为共享截止时间：总预算 2.0 s。
+        # 单帧 OCR 实测 19~101 ms（KB-PERF-036），2.0 s 已是 20~100 倍余量。
+        deadline = time.monotonic() + 2.0
         for attr in self.SCAN_MODE_ATTRS:
             controller = self._built(attr)
-            if controller is not None:
-                controller._wait_for_thread_stop(timeout=2.0)
+            if controller is None:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            controller._wait_for_thread_stop(timeout=remaining)
 
         # 3. 停止TTS服务
         tts = self._built("tts_service")

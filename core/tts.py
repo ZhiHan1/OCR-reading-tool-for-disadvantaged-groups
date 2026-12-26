@@ -67,6 +67,31 @@ def split_sentences(text: str):
     return [part.strip() for part in parts if part.strip()]
 
 
+def realtime_max_lag_seconds(config=None) -> float:
+    """实时字幕允许的最大滞后秒数（0 = 宁可滞后也全部朗读）
+
+    配置键 `translation.max_lag_seconds`。这一条预算同时管住两段滞后
+    （KB-TR-010）：
+
+    - 翻译队列：`controllers/translation_manager.py` 的 `_stale_age()`
+    - 播放队列：本模块的 `TTSManager._is_stale()`
+
+    实测（2026-12-22 本机真实 GGUF + SAPI）：翻译 0.27~5.0s、朗读 1.0~20s，
+    而字幕最快 0.8s 一句（scan_interval 0.4 × stable_frames 2）。处理速度
+    结构性低于字幕速度，不给上界的话滞后会一直增长——表现为「卡住」。
+
+    Args:
+        config: 配置管理器；None 时用全局配置（测试可传入假配置）
+    """
+    cfg = config if config is not None else get_config()
+    value = cfg.get("translation", "max_lag_seconds", default=6.0)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 6.0
+    return max(0.0, seconds)
+
+
 def _culture_from_lcid(hex_lcid) -> str:
     """把 SAPI 返回的十六进制 LCID（如 "804"）转成 "zh-CN" 这样的语言标记"""
     try:
@@ -281,9 +306,17 @@ class _SentenceQueue:
         with self._cond:
             return self._deque[0] if self._deque else None
 
-    def clear(self):
+    def size(self):
+        """当前排队条数（用于判断「后面还有更新的一句在等」）"""
         with self._cond:
+            return len(self._deque)
+
+    def clear(self):
+        """清空队列，返回被丢弃的句子数"""
+        with self._cond:
+            dropped = len(self._deque)
             self._deque.clear()
+            return dropped
 
 
 class TTSManager:
@@ -299,8 +332,10 @@ class TTSManager:
     """
 
     def __init__(self, rate=None, volume=None, voice_index=None, voice_name=None,
-                 pitch=None, backend=None, edge_voice=None):
-        config = get_config()
+                 pitch=None, backend=None, edge_voice=None, config=None):
+        config = config if config is not None else get_config()
+        # 保存一份：实时字幕的滞后预算从这里读（测试可注入假配置）
+        self.config = config
 
         self.rate = rate if rate is not None else config.get("tts", "rate", default=0)
         self.volume = volume if volume is not None else config.get("tts", "volume", default=1.0)
@@ -326,6 +361,11 @@ class TTSManager:
 
         # 在线语音音频缓存（LRU，键 = 语音+文本+语速/音量/音调）
         self._cache_max = config.get("tts", "cache_max", default=128)
+        # 字节上界（KB-PERF-039）：长句 MP3 数百 KB，只按条数限制会常驻几十 MB。
+        self._cache_max_bytes = int(
+            config.get("tts", "cache_max_mb", default=24)) * 1024 * 1024
+        self._cache_bytes = 0
+        self._cache_bytes_by_key = {}
         self._audio_cache = collections.OrderedDict()
         self._cache_lock = threading.Lock()
 
@@ -340,6 +380,9 @@ class TTSManager:
         self._paused.set()
         # 是否正在朗读（仅作状态标记，打断不依赖它）
         self._speaking = threading.Event()
+
+        # 因「播出时已过期」被跳过的实时字幕条数（只统计，供排查用）
+        self._skipped_stale = 0
 
         # 朗读代号
         self._seq = 0
@@ -422,7 +465,7 @@ class TTSManager:
 
     # ===== 对外朗读接口 =====
 
-    def add(self, text, interrupt=False, dedup=True):
+    def add(self, text, interrupt=False, dedup=True, realtime=False):
         """添加文本到朗读队列
 
         Args:
@@ -431,6 +474,9 @@ class TTSManager:
             dedup: 是否启用「同一句 2 秒内不重复朗读」的兜底去重。
                    功能1/功能2 是用户手动触发，必须传 False——否则重复点同一句
                    会被静默丢弃，表现为"点了没反应"。
+            realtime: 是否为实时字幕（功能3）。实时字幕在队列里积压过久时会被
+                      跳过（详见 `_is_stale()`），因为播出来早已离屏；漫画 /
+                      游戏是顺序阅读的正文，默认 False = 一句不丢。
         """
         if not self.enabled or not text:
             return
@@ -458,8 +504,14 @@ class TTSManager:
 
         # 入队（队列满时丢弃最旧的）。带上代号，_speak 用它判断自己是否已作废。
         # 长文本按句入队：第一句可立即开始，停止时也无需等待整段文本。
+        enqueued_at = time.monotonic()
         for sentence in split_sentences(text):
-            self.queue.put((seq, sentence))
+            self.queue.put({
+                "seq": seq,
+                "text": sentence,
+                "enqueued_at": enqueued_at,
+                "realtime": bool(realtime),
+            })
 
     def clear(self):
         """清空队列"""
@@ -489,15 +541,50 @@ class TTSManager:
                 item = self.queue.get(timeout=0.2)
                 if item is None:
                     continue
-                seq, text = item
+                if self._is_stale(item):
+                    self._skipped_stale += 1
+                    print(f"[TTS] 跳过过期字幕（播出时已离屏）: {item['text'][:24]}",
+                          flush=True)
+                    continue
                 try:
-                    self._speak(text, seq)
+                    self._speak(item["text"], item["seq"])
                 except Exception as e:
                     print(f"[TTS错误] {e}")
         finally:
             self._close_voice()
             if pythoncom is not None:
                 pythoncom.CoUninitialize()
+
+    def _is_stale(self, item) -> bool:
+        """这条排队中的实时字幕是否已经过期到不值得再读
+
+        播放端同样需要滞后上界（KB-TR-010）：翻译再快也没用，一句长译文要念
+        2.8 秒，而字幕 0.8 秒就来一句——积压全堆在播放队列里，用户听到的是
+        半分钟前的内容，表现为「卡住」。
+
+        同时满足三条才跳过：
+
+        1. 这条是实时字幕（``add(..., realtime=True)``）。漫画 / 游戏是顺序
+           阅读的正文，漏一句就是丢内容，永不跳过。
+        2. 队列里**还有更新的一句在等**。只剩这一句时（静态文档、最后一句
+           字幕）再慢也必须读完，否则整段文字被拦腰截断。
+        3. 排队时间已超过 ``translation.max_lag_seconds``（0 = 不跳过）。
+        """
+        if not item.get("realtime"):
+            return False
+        budget = realtime_max_lag_seconds(self.config)
+        if budget <= 0:
+            return False
+        if self.queue.size() <= 0:
+            return False
+        enqueued_at = item.get("enqueued_at")
+        if enqueued_at is None:
+            return False
+        return (time.monotonic() - enqueued_at) > budget
+
+    def skipped_stale_count(self) -> int:
+        """因播出时已过期而跳过的实时字幕条数（累计）"""
+        return self._skipped_stale
 
     def _ensure_voice(self):
         """获取（首次创建）SpVoice —— 必须由工作线程调用"""
@@ -623,8 +710,31 @@ class TTSManager:
         with self._cache_lock:
             self._audio_cache[key] = audio
             self._audio_cache.move_to_end(key)
-            while len(self._audio_cache) > self._cache_max:
-                self._audio_cache.popitem(last=False)
+            # 双重上限（KB-PERF-039）：原来只按**条数**淘汰（默认 128 条），
+            # 而一条长句的 MP3 可达数百 KB → 128 条就是几十 MB 常驻。
+            # 现在同时限制总字节数：长句会挤掉更多短句，内存有硬上界。
+            size = len(audio) if isinstance(audio, (bytes, bytearray)) else 0
+            self._cache_bytes += size
+            self._cache_bytes_by_key[key] = size
+            while (len(self._audio_cache) > self._cache_max
+                   or self._cache_bytes > self._cache_max_bytes):
+                if not self._audio_cache:
+                    break
+                old_key, _old = self._audio_cache.popitem(last=False)
+                self._cache_bytes -= self._cache_bytes_by_key.pop(old_key, 0)
+            if self._cache_bytes < 0:
+                self._cache_bytes = 0
+
+    def _cache_clear(self):
+        """清空音频缓存（切换后端 / stop 时调用，KB-PERF-039）。
+
+        原来切到 SAPI 本地合成或 stop() 都不清缓存——纯本地用户
+        白白为「在线语音才会用」的缓存付内存。
+        """
+        with self._cache_lock:
+            self._audio_cache.clear()
+            self._cache_bytes_by_key.clear()
+            self._cache_bytes = 0
 
     def _edge_audio(self, text, seq):
         """获取某句的音频：先查缓存，再等预取，最后同步合成"""
@@ -657,7 +767,7 @@ class TTSManager:
         nxt = self.queue.peek()
         if not nxt:
             return
-        _, next_text = nxt
+        next_text = nxt["text"]
         key = self._edge_key(next_text)
         if self._cache_get(key) is not None:
             return
@@ -841,6 +951,9 @@ class TTSManager:
         if backend != self.backend:
             self.backend = backend
             self._new_seq()
+            # 切到本机合成就没必要再留着在线语音的音频缓存（KB-PERF-039）
+            if backend != "edge":
+                self._cache_clear()
 
     def set_edge_voice(self, edge_voice):
         """动态切换在线语音（下一句生效）"""

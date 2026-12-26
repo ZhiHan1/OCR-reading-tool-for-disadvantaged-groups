@@ -639,6 +639,8 @@ print(sess.get_providers())   # ['CUDAExecutionProvider', 'CPUExecutionProvider'
 
 **还能再小的部分（均未做，需要先决策）**：
 
+> 2026-12-23 复核：4 项均已处理或失效，当前开放方向见 §13.6.6。Paraformer INT8 已失效（模型已外置，`OCR_Reader_Web.spec:2,70`；`paraformer_onnx` 引擎已落地，`core/asr_paraformer_onnx.py`、`qt_web/voice_pipeline.py:141,152,177`）；`cv2` 已否决（§13.5 实测 RapidOCR `import cv2`）；`sklearn`/`llvmlite` 已完成（`OCR_Reader_Web.spec:34-41`，KB-PERF-013 §13.4）；PySide6 精简已完成（`OCR_Reader_Web.spec:56-95`，KB-PERF-013 §13.3）。
+
 | 候选 | 可省 | 拦路点 |
 | --- | --- | --- |
 | Paraformer 转 INT8 ONNX | 约 0.5 GB | 会丢热词，且 6/6 样本不足以定论（见 §8） |
@@ -648,6 +650,7 @@ print(sess.get_providers())   # ['CUDAExecutionProvider', 'CPUExecutionProvider'
 
 **变更记录**：2026-11-15 CUDA 运行时白名单化，删 5 个未加载 DLL（354.0 MB），
 真实 OCR 模型 3/3 复验通过；`tools/stage_gpu_runtime.py` 改精确清单。
+2026-12-23 复核并标注遗留项状态（见正文各表）：§11.5 四行候选均已处理或失效（见上表上方标注）。
 
 ---
 
@@ -1104,3 +1107,174 @@ self.app.translation.on_result = self.bridge.emit_result
 证明不了「没有被重复实现」。重复的 `_show_result` 和继承来的 `_show_result`
 行为完全一样，功能测试永远绿。必须直接检查「这个类里有没有定义这个方法」。
 
+## 15. 启动与关闭延迟基线（KB-PERF-043，2026-12-23）
+
+> 测量方法：每项在独立子进程里串行计时（项目根、`py -3.14`、offscreen），
+> 不改任何源文件；原始结果保存在 `.cache/boot_measure.json`（运行时数据，不入库）。
+> 完整优化方案与实施顺序见 KB-PERF-044（`optimization-plan.md`）。
+
+### 15.1 启动：同步构造成本很小，大头是阻塞等待与 Chromium
+
+| 测量项 | 子进程墙钟 | 子进程内耗时 |
+| --- | --- | --- |
+| `import PySide6.QtWebEngineWidgets` | 0.40 s | 0.28 s |
+| `import core.tts_service` | 0.34 s | 0.25 s |
+| `import core.translation_service` | 0.10 s | 0.01 s |
+| `import qt_web.api` | 0.34 s | 0.22 s |
+| `import qt_web.hotkey_engine` | 0.28 s | 0.18 s |
+| `import qt_web.main`（全量顶层 import 链） | **0.96 s** | 0.80 s |
+| `TranslationService(cfg)` 构造（含 4 个后端逐个 `import_module`） | 0.28 s | 构造 0.004 s + 注册 0.089 s |
+| `TTSService(cfg)` | 0.32 s | import 0.108 s + 构造 0.001 s + `stop()` 0.02 s |
+| `AppController()` 构造（13 个懒成员全未实例化） | 0.49 s（含 import） | 0.002 s |
+| `QWebEngineView()` 构造（offscreen） | 0.34 s（含 QApplication） | ≈0 s（真实渲染初始化未测） |
+
+**结论**：
+
+1. 启动期同步 Python 构造/import 合计不到 1.5 s，其中
+   `PySide6.QtWebEngineWidgets` 单个 0.40 s 是硬下界（Web 版必须用）。
+2. 更大的延迟来自**主线程阻塞等待**与 **Chromium 初始化**：
+   - `qt_web/hotkey_engine.py:423` 的 `ready.wait(1.0)`：启动时在主线程同步等
+     钩子线程就绪，最坏 1.0 s；
+   - `qt_web/main.py:378-382` 构造 `TranslationManager` 时访问
+     `app.tts_service` / `app.translation_service`，把 `AppController` 的懒成员
+     （`controllers/app_controller.py:28`，13 项）提前实例化；
+   - `qt_web/api.py:87` 的 `_later(0, self._scan_model_folders)` 在窗口刚建好
+     就扫模型目录。
+3. 因此启动优化先做「把同步等待 / 提前实例化挪出关键路径」，**不做**全局
+   import 重排（收益小、风险大）。
+
+### 15.2 关闭：串行 join 上界约 14.5 s
+
+关闭链在 `qt_web/main.py:709-761`（`_on_quit`），全部步骤串行、且每步异常被
+`try/except` 吞掉，末尾 `os._exit(0)`：
+
+| 步骤 | 代码位置 | 最坏等待 |
+| --- | --- | --- |
+| `voice.close()` → `_discard()` 的 `waitForFinished(1500)` | `qt_web/voice_session.py:80-96`（经 `:325`） | 1.5 s（**不可缩短**，KB `final-batch.md:75-76`：会抢麦） |
+| `hotkey_engine.stop()`：`_stop_hook` 最多 20×`join(0.1)` + 调度线程 `join(0.5)` | `qt_web/hotkey_engine.py:400-411`、`:469-485` | 2.0 s + 0.5 s |
+| `translation_manager.stop_worker()`：`join(timeout=2.0)` | `controllers/translation_manager.py:229-237` | 2.0 s |
+| `app.shutdown()`：3 个扫描线程各 `_wait_for_thread_stop(timeout=2.0)` | `controllers/app_controller.py:271-294` | 6.0 s |
+| `app.shutdown()` 内 `tts.stop()`：`join(1.5)` | `core/tts.py:422-432` | 1.5 s |
+| `app.shutdown()` 内 `translation.stop()`：持 `_lock` 调 `unload()` | `core/translation_service.py:470-481` | 取决于 GGUF 卸载耗时（未测） |
+| `tray.stop()`：`icon.stop()` + `join(1.0)` | `utils/system_tray.py:119-134` | 1.0 s |
+
+**结论**：
+
+1. 最坏串行上界约 **14.5 s**（不含 GGUF unload 与 `config.save`），这是上界不是
+   实测；多数情况下线程会先醒。
+2. 结尾是 `os._exit(0)`，因此「进程即将退出」时对普通工作线程的逐个等待可以
+   并行化/收敛；但 `UnhookWindowsHookEx`（残留钩子会让系统卡）与 `config.save()`
+   （关窗会用内存配置覆盖磁盘，KB-GOT-007）必须保留。
+3. 优化顺序：**先测真实关闭耗时 → 砍无效等待（热键 20×0.1 重试）→ 并行等待
+   扫描/TTS/翻译线程**；`voice_session` 的 1500 ms 不动。
+
+### 15.3 验收基线（已补，见 §15.6）
+
+- 启动总耗时（`web_entry.py` → `WebMainWindow.show()` 完成 → 首个 `api.push`
+  到达前端）→ **已测**：`tools/measure_start_close.py`，前端就绪 2.08~2.25 s。
+- 关闭总耗时（`_on_quit` 墙钟 + 各步耗时列表）→ **已测**：Q4b 后 32.5~124.1 ms。
+- 改完 S/Q 条目后按 KB-GOT-005 补守门测试与反向验证（串行，不与测试套件并行，
+  KB-GOT-018）。
+
+### 15.4 实施记录：S1 启动去提前构造（2026-12-23）
+
+- **改动**：`qt_web/main.py` 构造 `TranslationManager` 不再访问
+  `app.tts_service`、也不再传 `app.translation_service` 实例；
+  `controllers/translation_manager.py` 新增惰性 `translation_service` property，
+  构造期只保存工厂（`translation_service_factory`）。`self.tts` 本就不参与翻译
+  流程，直接不传。
+- **实测**（`tools/smoke_gui.py` 的 `window_init_ms`，同口径对比）：
+
+  | 状态 | window_init_ms |
+  | --- | --- |
+  | 改前 | 1196 |
+  | 改后（第 1 次） | 735 |
+  | 改后（第 2 次） | 643 |
+
+  构造耗时下降约 **0.46~0.55 s（约 40~46%）**。`window_init_ms` 是
+  `WebMainWindow` 构造耗时，不含 Chromium 渲染与 JS 就绪，与 §15.1 同口径。
+- **守门**：`tests/test_backend_refactor.py::LazyTranslationServiceTest`（4 项）。
+- **反向验证**：S1-1 恢复「提前访问 app.tts_service / 传实例」、S1-2 构造期立即
+  解析服务 → 均 `CAUGHT`，源文件已还原 `identical=True`。
+
+### 15.5 实施记录：S2 / S4 / Q1 / Q3（2026-12-23）
+
+- **S2 钩子就绪等待**：`qt_web/hotkey_engine.py:415` 新增类属性
+  `HOOK_READY_TIMEOUT = 0.1`，`:425` 改 `ready.wait(self.HOOK_READY_TIMEOUT)`
+  （原 `ready.wait(1.0)`）。实测（`tools/measure_close_path.py`，真实 Win32 钩子，
+  3 次）：改前钩子就绪后 `wait(1.0)` 仍耗满 **1005.25 / 1000.18 / 1011.61 ms**；
+  改后同脚本 **114.91 / 109.22 / 108.00 ms**（探测 stub 没有真实回调，读数就是
+  0.1 s 上限本身，正好证明「原 1.0 s 是白等」）。守门：
+  `tests/test_hotkey_topmost.py::HotkeyEngineSourceTest.test_install_hook_wait_is_short`
+  （断言用 `HOOK_READY_TIMEOUT` 且 ≤ 0.25 s）；反向验证 `CAUGHT`。
+- **S4 翻译后端按需注册**：`core/translation_service.py` 构造期不再
+  `_register_backends()` 全量导入四后端，改为只注册配置指定的后端；新增
+  `ensure_backend(key)`，在 `_ensure_model_loaded` / `_load_model` /
+  `get_available_models` 时按需触发。实测：`TranslationService()` 构造
+  **168.9 → 94.0 ms**；四后端分别 import 的耗时 `gguf 20.7 / opus 1.1 /
+  google 1.4 / custom_openai 121.9 ms`，只用 GGUF 的会话省掉其余三个。
+  守门：`tests/test_backend_refactor.py::OnDemandBackendRegistrationTest`（4 项）；
+  反向验证 `CAUGHT`。
+- **Q1 钩子停止等待**：`hotkey_engine._stop_hook` 20×`join(0.1)` → 5×`join(0.1)`，
+  保留 `UnhookWindowsHookEx`。实测 `_stop_hook` 真实耗时 **0.08~0.22 ms**
+  （钩子线程早已退出，原 20 次循环在正常路径只走第一次，最坏上界从 2.0 s 降到
+  0.5 s）。守门：`HotkeyEngineSourceTest.test_stop_unhooks_for_real` 断言
+  `range(5)` 且不含 `range(20)`；反向验证 `CAUGHT`。
+- **Q3 关闭先停翻译轮询**：`qt_web/main.py::_on_quit` 把
+  `_translation_timer.stop()` 提到 `config.save()` 之前（原在 `pause_hotkeys`
+  之后），关闭期间不再被 120 ms 定时器拉起 `drain/deliver`；`config.save()` 仍在
+  任何阻塞等待之前。守门：
+  `tests/test_hotkey_topmost.py::MainWindowHotkeyWiringTest.test_quit_stops_translation_timer_before_waits`；
+  反向验证 `CAUGHT`（挪回阻塞等待之后 → 测试失败）。
+- **Q4 关闭慢收尾并行化**：`qt_web/main.py` 新增
+  `run_shutdown_steps(steps, budget=SHUTDOWN_PARALLEL_BUDGET=2.5)`，
+  `_on_quit` 末段把 `translation_manager.stop_worker`（join ≤2.0 s）、
+  `app.shutdown`（扫描线程共享 2.0 s + `tts.stop` ≤1.5 s）、`tray.stop`
+  （join ≤1.0 s）并行等待；串行最坏约 6.5 s → 主线程最多等 2.5 s。守门：
+  `tests/test_hotkey_topmost.py::MainWindowHotkeyWiringTest.test_quit_parallelizes_slow_stops`
+  + `ShutdownParallelStepsTest`（并发/异常隔离/预算 3 项）；反向验证 2 点
+  `CAUGHT`（退回串行调用 / 退回串行执行均变红）。真实托盘实测
+  `tray.stop()` 仅 **2.15 ms**（`icon.stop()` 后线程立刻退出，1.0 s 是上限不是实耗）。
+- **Q4b 停止哨兵唤醒翻译 worker**：`controllers/translation_manager.py` 的
+  `stop_worker` 原来只置 `_worker_running=False`，工作线程阻塞在
+  `request_queue.get(timeout=1.0)` 上要等轮询到期——实测关闭链里这一步
+  **848~884 ms**。改为投模块级 `_WORKER_STOP` 哨兵立刻唤醒，`_worker` 读到
+  哨兵即 `break`，`_drop_worker_stops()` 清掉未被消费的哨兵（防下次
+  `start_worker` 立刻被打死）。守门：
+  `tests/test_backend_refactor.py::WorkerStopWakeupTest`（2 项）；反向 `CAUGHT`。
+
+### 15.6 启动/关闭验收基线（2026-12-23，`tools/measure_start_close.py`）
+
+真实 `WebMainWindow`（隐藏不显示），子进程内 `T0` 起算，2 次采样；
+父进程每次结束按字节还原 `config.yaml`（`restored: True`）。原始数据
+`.cache/start_close_measure.json`。
+
+另有一次独立脚本实测（`tools/measure_close_path.py`，2026-12-23 D/E/G 之后复跑）：
+`S2_hook_install_ms` 103.35 / 108.07 / 109.03 ms、`Q1_hook_stop_ms` 0.24 / 0.76 / 0.19 ms、
+`Q4b_stop_worker_ms` 0.37 ms、`Q4_tray_stop_ms` 3.29 ms（真实 pystray，线程退出
+`tray_alive=false`）。该脚本此前 `qt_web.system_tray` 路径写错、Q3 段依赖
+`_worker_thread=None`（已被 Q4b 消解），本轮一并修正并补了真实托盘测量。
+
+| 测量项 | 样本 1 | 样本 2 |
+| --- | --- | --- |
+| `import_main_ms`（全部 import） | 239.1 | 257.3 |
+| `window_init_ms`（`WebMainWindow()`） | 730.4 | 629.9 |
+| `show_ms` | 163.1 | 129.8 |
+| `load_finished_ms`（进程起） | 2206.1 | 2027.6 |
+| `frontend_ready_ms`（`APP.nav` 就绪） | 2248.7 | 2082.2 |
+| `first_push_ms`（首个 `WebApi._push`） | 1729.0 | 1570.3 |
+| `close_total_ms`（Q4b 前） | 861.0 | 896.6 |
+| `close_total_ms`（Q4b 后） | **124.1** | **32.5** |
+
+关闭分步（Q4b 后）：`config.save` 7~10 ms、`voice.close` 0.05 ms、
+`hotkey_engine.stop` 1.0~1.4 ms、`stop_worker` **0.3~1.3 ms**、
+`app.shutdown` 22~109 ms、`tray.stop` 2.2~3.6 ms；三段并行，墙钟由最慢的
+`app.shutdown` 决定。启动侧：窗口构造 + `show` 约 0.76~0.89 s，
+`loadFinished` 之后到 `APP.nav` 就绪只差 42~66 ms，Chromium 加载是主要耗时
+（与 §15.1「大头在 Chromium」一致）。
+
+**变更记录**：2026-12-23 新增本节（只读基线测量，未改任何源文件）；
+2026-12-23 追加 §15.4（S1 实施后实测）；2026-12-23 追加 §15.5（S2/S4/Q1/Q3/Q4）；
+2026-12-23 追加 §15.6（S5/Q5 真机启动关闭基线 + Q4b 后关闭墙钟）；
+2026-12-23 修正 `tools/measure_close_path.py`（托盘路径、Q3 段）并在 D/E/G 后复跑，
+补记独立采样数据。

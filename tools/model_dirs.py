@@ -15,9 +15,24 @@ from pathlib import Path
 import yaml
 
 # 语音识别模型：(源目录相对路径, 模型 id, 显示名)。目录不存在时视为可选。
+#
+# 目录命名有两代（KB-PERF-043）：
+# - **ONNX 版**（sherpa-onnx，当前在用）：`sensevoice-onnx` / `paraformer-onnx`，
+#   靠 `model.int8.onnx` / `model.onnx` 等文件识别，没有 config.yaml；
+# - **FunASR 版**（torch）：`paraformer-large`，靠 `config.yaml` + `model.pt`。
+#
+# 历史上这里只写了 FunASR 名字（`SenseVoiceSmall`），而实际目录早已叫
+# `sensevoice-onnx` → 打包时同步脚本「找不到即跳过」，产物里没有 SenseVoice，
+# 运行期只能回退 Paraformer。**表要与真实目录保持一致。**
 VOICE_MODELS = (
+    ('模型/语音/sensevoice-onnx', 'sensevoice', 'SenseVoice-Small (ONNX)'),
+    ('模型/语音/paraformer-onnx', 'paraformer_onnx', 'Paraformer (ONNX)'),
+    ('模型/语音/paraformer-large', 'paraformer_large', 'Paraformer-Large (FunASR)'),
+)
+
+# 旧目录名（仅用于兼容早期产物；缺失不算错误）
+VOICE_MODELS_LEGACY = (
     ('模型/语音/SenseVoiceSmall', 'sensevoice', 'SenseVoice-Small'),
-    ('模型/语音/paraformer-large', 'paraformer_large', 'Paraformer-Large'),
 )
 
 # 运行时必需件：(源相对路径, 目标相对路径)。缺一不可。
@@ -29,6 +44,9 @@ RUNTIME_MODELS = (
 # 一个模型目录要能用的最小文件集
 MODEL_FILES = ('config.yaml', 'model.pt')
 
+# ONNX（sherpa-onnx）模型的识别文件：任一存在即视为可用模型目录
+ONNX_MARKERS = ('model.int8.onnx', 'model.onnx', 'model.fp16.onnx')
+
 # FunASR config.yaml 里的 `model` 字段 → 统一 kind
 KINDS = {
     'SenseVoiceSmall': 'sensevoice',
@@ -38,7 +56,9 @@ KINDS = {
 
 
 def detect_kind(directory):
-    """读 `<directory>/config.yaml` 判断模型种类，无法判断时返回 None。
+    """读 `<directory>/config.yaml` 判断**FunASR** 模型种类，无法判断时返回 None。
+
+    ONNX 模型没有 config.yaml，请用 `is_onnx_model()` 先判断。
 
     Args:
         directory: 模型目录（含 config.yaml）
@@ -53,3 +73,28 @@ def detect_kind(directory):
     if not isinstance(data, dict):
         return None
     return KINDS.get(data.get('model'))
+
+
+def is_onnx_model(directory) -> bool:
+    """目录里是否存在 sherpa-onnx 的模型文件（KB-PERF-043）。
+
+    用于区分「ONNX 模型目录」与「FunASR 模型目录」：
+    前者没有 config.yaml/model.pt，只有 `*.onnx` + `tokens.txt`。
+    """
+    d = Path(directory)
+    if not d.is_dir():
+        return False
+    return any((d / name).is_file() for name in ONNX_MARKERS)
+
+
+def model_kind_any(directory):
+    """综合判断模型种类：先看 ONNX 文件，再看 FunASR config.yaml。"""
+    d = Path(directory)
+    if is_onnx_model(d):
+        name = d.name.lower()
+        if 'sensevoice' in name:
+            return 'sensevoice'
+        if 'paraformer' in name:
+            return 'paraformer_onnx'
+        return 'onnx'
+    return detect_kind(d)

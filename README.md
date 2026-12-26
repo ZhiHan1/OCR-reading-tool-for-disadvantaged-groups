@@ -72,21 +72,23 @@
 
 ## 界面形态
 
-提供两套自研界面，**Web UI 为当前主线**：
+提供两套自研界面，**Web UI 为当前主线**，另提供 Windows 11 Fluent 风格的 QML 界面：
 
 | 形态 | 入口 | 状态 |
 | --- | --- | --- |
 | Web UI（QWebEngine + HTML/CSS/JS） | `web_entry.py` | ✅ 主线，开发与发布均基于此 |
+| QML UI（Qt Quick + FluentWinUI3） | `qml_entry.py` / `python -m qt_qml.main` | ✅ 功能对等，可独立打包（`--ui qml`） |
 | 原生 Qt Widgets | `qt_main.py` | 保留作回退参考 |
 
-界面视觉语言：深色磨砂主题、圆角卡片、侧边栏分组导航、页面切换过渡动画。
+Web 界面视觉语言：深色磨砂主题、圆角卡片、侧边栏分组导航、页面切换过渡动画。
+QML 界面采用 Win11 Fluent 视觉（Mica、FluentWinUI3 控件、Segoe UI Variable + 微软雅黑 UI 回落）。
 
 ## 技术栈
 
 **后端**
 
 - Python 3.14
-- PySide6（Qt 6 WebEngine + WebChannel）
+- PySide6（Web：Qt 6 WebEngine + WebChannel；QML：Qt Quick / Qt Quick Controls 2）
 - RapidOCR（ONNX Runtime，可选 CUDA 加速）
 - FunASR / PyTorch（语音识别）
 - llama-cpp-python（GGUF 翻译）
@@ -115,6 +117,12 @@ OCR模块化项目/
 │   ├── voice_session.py      #   语音会话与子进程管理
 │   ├── voice_pipeline.py     #   录音 / VAD / 串行 ASR
 │   └── web/                  #   index.html、js/、css/
+├── qt_qml/                   # Win11 Fluent QML UI 外壳
+│   ├── main.py               #   窗口、Mica、QML 引擎与托盘
+│   ├── bridge.py             #   QML ↔ Python 通道（QVariantMap）
+│   ├── shell.py              #   后端接线、悬浮窗置顶守卫、休眠唤醒
+│   ├── release_gui_check.py  #   发布版 QML 自检
+│   └── qml/                  #   Main.qml 与各页面组件
 ├── utils/                    # 路径、日志、环境限制等通用工具
 ├── tools/                    # 开发脚本：验证、基准、模型 staging
 ├── tests/                    # 单元与质量回归测试
@@ -123,8 +131,12 @@ OCR模块化项目/
 ├── models/                   # 程序内部模型（VAD、标点、OCR、目录簿）
 ├── defaults.yaml             # 出厂默认配置
 ├── requirements.txt          # 运行依赖
-├── build_web.py              # 一键打包（6 步）
-└── WEB_RELEASE.md            # 发布版说明
+├── build_web.py              # 一键打包（6 步，--ui web|qml|both）
+├── build_qml.ps1             # QML 版打包包装脚本
+├── qml_entry.py              # QML 冻结入口
+├── OCR_Reader_Qml.spec       # QML 版 PyInstaller spec
+├── WEB_RELEASE.md            # Web 版发布说明
+└── QML_RELEASE.md            # QML 版发布说明
 ```
 
 ## 快速开始
@@ -178,6 +190,12 @@ py -3.14 web_entry.py
 
 # 或使用脚本
 .\run_web.ps1
+
+# QML 界面（Win11 Fluent 新 UI）
+py -3.14 -m qt_qml.main
+
+# 或使用脚本（也可直接双击 run_qml.bat）
+.\run_qml.ps1
 ```
 
 首次启动会在项目根目录自动生成 `config.yaml`。
@@ -210,18 +228,25 @@ py -3.14 tools\smoke_gui.py
 ## 打包发布
 
 ```powershell
-py -3.14 build_web.py                    # 完整打包 + 自检
+py -3.14 build_web.py                    # Web 版完整打包 + 自检
 py -3.14 build_web.py --skip-tests       # 跳过自检（快速迭代）
 py -3.14 build_web.py --tag v1.0.0       # 带版本标签
+
+py -3.14 build_web.py --ui qml           # QML 版完整打包 + 自检
+py -3.14 build_web.py --ui qml --no-cuda # QML CPU 精简版（省约 2.1 GB）
+.\build_qml.ps1                          # 等价的 QML 包装脚本
 ```
 
 打包 6 个阶段：环境预检 → PyInstaller 双 EXE → 随包说明与图标 → 运行时资源 staging
-→ 发布版自检 → 汇总。产物位于 `dist/Web-<时间戳>/OCR_Reader_Web/`，
-以 `release-test.json` 的 `ok: true` 为完整通过标志。
+→ 发布版自检 → 汇总。Web 产物位于 `dist/Web-<时间戳>/OCR_Reader_Web/`，
+QML 产物位于 `dist/Qml-<时间戳>/OCR_Reader_Qml/`，各自由 `build/latest-*-release.txt`
+记录最新路径，以 `release-test.json` 的 `ok: true` 为完整通过标志。
 
-自检覆盖 25 项：页面渲染、OCR 实际识别、CUDA 实际推理、语音模型推理、
+Web 自检覆盖 25 项：页面渲染、OCR 实际识别、CUDA 实际推理、语音模型推理、
 工作进程 IPC 与录音启停、麦克风枚举、依赖隔离、翻译 GGUF 外置等。
-详见 [`WEB_RELEASE.md`](WEB_RELEASE.md)。
+QML 自检同样验证真实 QML 引擎加载、`FluentWinUI3` 样式、Mica 回读、6 个页面、
+无 WebEngine DLL 与两类 EXE 的依赖隔离。详见 [`WEB_RELEASE.md`](WEB_RELEASE.md) /
+[`QML_RELEASE.md`](QML_RELEASE.md)。
 
 ## 开发约定
 

@@ -41,13 +41,13 @@
 
       const inputCard = C.card(
         "输入文字",
-        "要合成语音的文字内容",
+        "",
         '<textarea class="ta" id="tts-text" style="height:120px" placeholder="在此输入要朗读的文字…"></textarea>'
       );
 
       const paramCard = C.card(
-        "🎙️ 语音参数",
-        "本页设置仅对本页生效，不影响朗读功能",
+        "🎙️ 语音参数 " + C.info("本页设置仅对本页生效，不影响朗读功能", "语音参数说明"),
+        "",
         C.field(
           "语音来源",
           '<select class="select" id="tts-source" style="flex:1">' +
@@ -67,8 +67,8 @@
       );
 
       const playCard = C.card(
-        "试听与导出",
-        "试听与导出共用同一份合成结果",
+        "试听与导出 " + C.info("试听与导出共用同一份合成结果", "试听与导出说明"),
+        "",
         '<div class="progress-wrap mt-3">' +
           '<div class="progress"><i id="tts-bar"></i></div>' +
           '<span class="progress-time" id="tts-time">0:00 / 0:00</span>' +
@@ -91,11 +91,10 @@
             { style: "padding-top:0" }
           ) +
           C.field(
-            "文件名",
+            "文件名 " + C.info("支持 %Y%m%d 等占位符", "文件名占位符说明"),
             '<input class="select" id="tts-filename" style="flex:1;min-width:0" value="' +
               A.esc(t.filename_pattern || "") +
-              '" placeholder="留空则自动命名">',
-            { labelSmall: "支持 %Y%m%d 等占位符" }
+              '" placeholder="留空则自动命名">'
           )
       );
 
@@ -109,9 +108,8 @@
       const hint = A.qs("#tts-source-hint", root);
 
       function setStatus(text, kind) {
-        if (!status) return;
-        status.textContent = text;
-        status.style.color = kind === "err" ? "var(--ink-rose)" : kind === "ok" ? "var(--ink-green)" : "";
+        /* 统一走 C.paintStatus（KB-PERF-030），与 translate.js 共用一份实现 */
+        A.components.paintStatus(status, text, kind);
       }
 
       /* 进度条 + 右侧文字（试听/导出共用） */

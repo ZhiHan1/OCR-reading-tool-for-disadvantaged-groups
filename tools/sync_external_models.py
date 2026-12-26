@@ -20,13 +20,19 @@ import shutil
 import sys
 from pathlib import Path
 
-from model_dirs import KINDS, MODEL_FILES, detect_kind
+from model_dirs import (KINDS, MODEL_FILES, detect_kind, is_onnx_model,
+                           model_kind_any)
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# (源相对路径, 目标相对路径)。前两个是识别模型，后两个是运行时必需件。
+# (源相对路径, 目标相对路径)。识别模型 + 运行时必需件。
+#
+# ⚠ 目录名必须与真实模型目录一致（KB-PERF-043）：原来写死 `SenseVoiceSmall`，
+# 而实际目录是 ONNX 版 `sensevoice-onnx`（迁移到 sherpa-onnx 后改名了），
+# 于是打包时「找不到就跳过」，产物里没有 SenseVoice，运行期只能回退 Paraformer。
 VOICE_DIRS = (
-    ('模型/语音/SenseVoiceSmall', '模型/语音/SenseVoiceSmall'),
+    ('模型/语音/sensevoice-onnx', '模型/语音/sensevoice-onnx'),
+    ('模型/语音/paraformer-onnx', '模型/语音/paraformer-onnx'),
     ('模型/语音/paraformer-large', '模型/语音/paraformer-large'),
 )
 RUNTIME_DIRS = (
@@ -49,6 +55,13 @@ def copy_tree(source, target):
             continue
         relative = item.relative_to(source)
         if any(part in {'.cache', '__pycache__'} for part in relative.parts):
+            continue
+        # **必须跳过下载残留**（KB-PERF-043）：`.part` / `.tmp` / `.bak` 是
+        # 未完成的下载或备份，打进产物既占体积又可能被误当成模型文件。
+        # 实测模型目录里就有一个 10 MB 的 `model.int8.onnx.part`。
+        if item.suffix.lower() in {'.part', '.tmp', '.bak'}:
+            continue
+        if item.name.endswith(('.part', '.tmp', '.bak')):
             continue
         destination = target / relative
         if destination.is_file() and destination.stat().st_size == item.stat().st_size:
@@ -73,11 +86,18 @@ def sync(target=None):
         if not source.is_dir():
             print(f'SYNC_SKIP_MISSING {source_rel}')
             continue
-        missing = [f for f in MODEL_FILES if not (source / f).is_file()]
-        if missing:
-            print(f'SYNC_SKIP_INCOMPLETE {source_rel} 缺 {", ".join(missing)}')
-            continue
-        kind = detect_kind(source)
+        # 完整性校验要**区分模型家族**（KB-PERF-043）：
+        # - FunASR 目录：必须有 config.yaml + model.pt；
+        # - ONNX（sherpa-onnx）目录：没有那两个文件，靠 *.onnx 判断。
+        # 原来一律要求 config.yaml/model.pt，导致 ONNX 目录被误判为「不完整」。
+        if is_onnx_model(source):
+            kind = model_kind_any(source)
+        else:
+            missing = [f for f in MODEL_FILES if not (source / f).is_file()]
+            if missing:
+                print(f'SYNC_SKIP_INCOMPLETE {source_rel} 缺 {", ".join(missing)}')
+                continue
+            kind = detect_kind(source)
         if kind is None:
             print(f'SYNC_SKIP_UNKNOWN_ARCH {source_rel}')
             continue

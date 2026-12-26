@@ -24,6 +24,9 @@
 | 非语音/设置页模型变动最多晚 30 s | 轮询降到 30 s | `WebApi._set_model_scan_active` |
 | 扫描模式同一时刻只跑一个 | 启动前先停其它模式，避免多线程抢 OCR | `do_toggle_scan` |
 | 结果区只追加不替换 | `_RESULT_TARGETS` 全部 `replace=False` | `qt_ui/bridge.py` |
+| 实时字幕超过 `max_lag_seconds` 会丢过期句 | 处理速度低于字幕速度，不设上界会越拖越远（KB-TR-010） | `controllers/translation_manager.py` |
+| 跨层引用的常量必须是模块级 | 类属性被 UI 层 `from ... import` 导入会在运行时抛 ImportError，把结果轮询整轮打断（KB-GOT-017） | `controllers/translation_manager.py` |
+| 反向验证不得与测试套件并行 | 它会临时改写源文件再还原，并发跑测试会读到半改代码，出现随机的「不同测试失败」（KB-GOT-018） | `tools/reverse_check_*.py` |
 
 ## 3. 文件编码事故与写入纪律（KB-GOT-002）
 
@@ -72,6 +75,8 @@ p.write_bytes(text.encode("utf-8"))            # 无 BOM
 - **禁止**读成 dict 改完整体写回：会把乱码扩散、注释丢失。
 - 只做**定点**修改：`config.set(section, key, value=...)` + `config.save()`。
 - 恢复默认 / 导入配置都是**整份替换**（见 KB-API-005），但会保留 `asr.hotwords`。
+- 2026-12-23：`defaults.yaml:1,19` 的 `?` 乱码已定点修回（`test_text` = 中文默认句，
+  守门 `tests/test_defaults_hygiene.py`）；`config.yaml` 仍只做定点修改，别整文件重写。
 
 ### 5.1 运行中手改 `config.yaml` 会被覆盖（KB-GOT-007）
 
@@ -243,20 +248,49 @@ def trial(label, path, old, new):
 | 扫描循环异常 | `stop_event.wait(interval)` 放在 `finally`，保证不空转 |
 | TTS `dedup` 参数 | 手动触发（功能1/2）必须传 `dedup=False`，否则连点同一句会「点了没反应」 |
 | 翻译接管返回 True | 调用方据此**不朗读原文**，不要在此处再发朗读 |
+| QML 子 `Window` 自动继承 `transientParent` | 在 `Main.qml` 的 `ApplicationWindow` 下声明子 `Window`，Qt 会把主窗设成它的 `transientParent` → Win32 owned window；主窗最小化/隐藏时 Windows 连它一起隐藏（`isVisible()` 仍 True）。独立悬浮窗必须显式 `transientParent: null` | `qt_qml/qml/VoiceFloat.qml` |
+| QML 透明悬浮窗的底色 | `Window { color: "transparent" }` 只让窗口底透明；QML 里再铺深色/半透明 `Rectangle` 仍会渲染成黑底方块。老版悬浮窗只画圆形底座 + 文字，底板必须 `transparent`；Canvas 擦除用 `destination-out`，不要拿透明卡片色当擦除色 | `qt_qml/qml/VoiceFloat.qml` |
+| `QT_QPA_DISABLE_REDIRECTION_SURFACE=1` | 为 Mica 设的进程级变量会让顶层窗口带 `WS_EX_NOREDIRECTIONBITMAP`；QML `Window { color: "transparent" }` 仍可透出下层（实测红底可见），不要盲目用 `SetWindowLongPtr` 清该位（Windows 可能拒绝，err=87） | `qt_qml/main.py` |
 
 ## 9. 打包与发布（KB-GOT-008）
 
 入口是仓库根目录的 `build_web.py`（`build_web.ps1` 只是薄封装）：
 
 ```powershell
-py -3.14 build_web.py                # 打包 + 发布版自检
+py -3.14 build_web.py                # Web 版打包 + 发布版自检（默认）
 py -3.14 build_web.py --skip-tests   # 只打包
+py -3.14 build_web.py --no-cuda      # CPU 精简版（省 2.1 GB）
+py -3.14 build_web.py --ui qml       # QML（Win11 Fluent）版打包 + 自检
+py -3.14 build_web.py --ui qml --no-cuda
+py -3.14 build_web.py --ui both      # 两套产物连出（开发用）
+.\build_qml.ps1                      # QML 打包的 PowerShell 薄封装
 ```
 
 流程固定 6 步：依赖预检 → PyInstaller 双 EXE → 复制 README/图标 →
 staging（OCR 权重 / 语音模型 / CUDA 运行库）→ `verify_web_release.py` → 汇总。
-产物在 `dist/Web-<yyyyMMdd-HHmmss>/OCR_Reader_Web/`，路径写入
-`build/latest-web-release.txt`；失败时现场全部保留（`build.log` 等）。
+Web 产物在 `dist/Web-<yyyyMMdd-HHmmss>/OCR_Reader_Web/`，路径写入
+`build/latest-web-release.txt`；QML 产物在
+`dist/Qml-<yyyyMMdd-HHmmss>/OCR_Reader_Qml/`，路径写入
+`build/latest-qml-release.txt`；失败时现场全部保留（`build.log` 等）。
+
+QML 分支（`build_web.py:build_qml_release`）：
+
+- spec 为 `OCR_Reader_Qml.spec`，入口 `qml_entry.py`，主程序 `OCR_Reader_QML.exe`，
+  共用 `OCR_VoiceWorker.exe`；数据只收 `qt_qml/qml`，不收 `qt_web/web`。
+- GUI 排除 `QtWebEngineWidgets/QtWebEngineCore/QtWebChannel` 及 `torch/funasr/...`；
+  worker 排除 `PySide6/shiboken6/rapidocr/onnxruntime/llama_cpp/...` 与 `qt_qml.*`。
+- `_QT_KEEP` 是 QML 专用 25 项 DLL 白名单；`PySide6/qml` 只保留
+  `QtQml/{Models,WorkerScript}`、`QtQuick/{Effects,Layouts,Shapes,Templates,Window}`、
+  `QtQuick/Controls/{Basic,FluentWinUI3,Fusion,impl}` 及容器直接文件，
+  剔除 `DesignHelpers` 与 `plugins/qmltooling/`。改 QML 模块清单或升级 PySide6 后
+  必须重跑一次完整 `--ui qml` 打包，确认 `gui` 自检通过。
+- 自检入口是 `qt_qml/release_gui_check.py`（冻结进程内真实 `make_app`/`load_window`，
+  校验 FluentWinUI3 样式、Mica 回读、6 个页面、悬浮窗、图标、目录、音色、MP3 编码，
+  退出前 `shell.shutdown()`），验证器是 `tools/verify_qml_release.py`，
+  共用常量与 `mark_skipped()` 在 `tools/release_verify_common.py`。
+- 默认同样不拷模型：3 项模型检查 + 5 项推理/会话门进 `deferred_checks`
+  （5 项写 `skip_reasons`），不判失败；`--expect-models` 只由 `--sync-models` 控制；
+  CPU 版反向断言无 CUDA 构件与清单，`config.yaml` 的 `ocr.device` 固定为 `cpu`。
 
 关键约定：
 
@@ -290,6 +324,16 @@ staging（OCR 权重 / 语音模型 / CUDA 运行库）→ `verify_web_release.p
   `_internal/onnxruntime/capi/`，不在 `gpu_runtime`，对账时别当成缺失。
 - 自检项含：6 个页面、GPU 实际推理、OCR 推理、GGUF 外置推理、
   worker IPC 录音启停、双 EXE 依赖隔离。`release-test.json` 的 `ok=true` 才算通过。
+- **2026-11-25：`--no-cuda` + 不带模型会被自检判失败（已修，KB-GOT-018）**。
+  `build_web.py` 文件头写着「缺模型不是打包错误，安装包可正常生成」，
+  但 `verify_web_release.py` 把 `ocr_runtime_assets` / `voice_models_external` /
+  `voice_registry` 直接写进 `checks` 判 False，于是**可用产物**拿不到
+  `WEB_BUILD_OK`（打包虽成功，退出码 1）。修法是给自检加 `--expect-models`：
+  只有打包时用了 `--sync-models` 才要求模型齐全；默认把这三项记进
+  `release-test.json` 的 `deferred_checks`（仍写报告、供人核查，但不判失败）。
+  守门：`tests/test_build_modes.py::ExternModelsOptionalTest`（含 AST 断言：
+  这三项不许绕过 `model_check()` 直接写 `checks`）。
+  反向验证：`tools/reverse_check_release_models.py`。
 - 2026-11-05 的改动：`stage_voice_models.py` 与 `verify_web_release.py`
   去掉 SenseVoiceSmall 硬编码，改为按实际模型自适应（此前缺该目录会直接打包失败）。
 - 2026-11-05 新增自检项 `microphone_listing`：由 worker 自检报告 `input_devices`，
@@ -389,3 +433,22 @@ git push                           # 代理已配在仓库本地
 README 的「快速开始」与「提交规范」是面向贡献者的说明，
 改动仓库约定时两边一起更新。
 
+---
+
+## 11. 助手输出与上下文纪律（KB-GOT-019）
+
+2026-12-23 本会话反复出现「过程叙述漏进可见回复」：消息里混着
+`Let me also check…`、`The user says…` 这类内心独白，用户三次打断；
+更要命的是打断落在工具调用中间时，那一轮会直接执行失败。
+
+**规则**
+
+1. **回复里只放成品**。要调工具时，消息里不写「我先看一下 / 让我检查 / 下一步」；
+   过程由工具调用本身表达，结论只在最后一条消息里给。
+2. **一次回复一个结论块**：结论 + 证据（`文件:行号` / 实测数据）+ 下一步；
+   不边想边写，不把待办碎念发出去。
+3. **长流程交给子代理**：跨 10+ 文件的审计、批量测量、打包自检交给子代理运行
+   （`explore` 只读 / `general` 通用），主线程只接收结论，避免上下文污染。
+4. **被打断就续当前动作**，不要重放推理、不要重新解释背景。
+
+**判据**：删掉一段文字后若用户对结论的理解不受影响，那段文字就不该出现在回复里。

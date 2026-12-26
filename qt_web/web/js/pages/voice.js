@@ -24,6 +24,34 @@
     { value: '0', label: '常驻（不退出）' },
   ];
 
+  /* 闲置「释放模型但保留进程」（暖进程档，KB-PERF-017）。
+     实测：常驻 338MB/0.02s、暖进程 60MB/1.27s、退出进程 0MB/2.00s。
+     「关闭」放最后，与闲置退出保持一致。 */
+  const IDLE_RELEASE_OPTIONS = [
+    { value: '60', label: '1 分钟后释放（3 分钟以上推荐）' },
+    { value: '120', label: '2 分钟后释放' },
+    { value: '300', label: '5 分钟后释放' },
+    { value: '0', label: '不释放（模型常驻内存）' },
+  ];
+
+  // 识别引擎三档并存，后处理（热词/幻觉过滤）完全共用，只有模型与运行时不同。
+  // 见 KNOWLEDGE/memory-optimization.md（KB-ASR-020）、dsh-voice-why-fast.md（KB-ASR-019）。
+  const ENGINE_OPTIONS = [
+    { value: 'sensevoice', label: 'SenseVoice（推荐，自带标点）' },
+    { value: 'paraformer_onnx', label: 'Paraformer-ONNX（省内存，无标点）' },
+    { value: 'funasr', label: 'Paraformer-PyTorch（完整标点，占内存）' },
+  ];
+
+  function engineCaption(engine) {
+    if (engine === 'sensevoice') {
+      return 'SenseVoice INT8：约 230 MB，加载约 1.4 秒，自带标点与数字规整；热词与幻觉过滤照常生效。';
+    }
+    if (engine === 'paraformer_onnx') {
+      return 'Paraformer ONNX：约 217 MB，加载约 1.9 秒，内存从 1426 MB 降到 322 MB；「不」带标点（补标点需另加 294 MB，不划算）。';
+    }
+    return 'Paraformer + PyTorch：完整标点（ct-punc），但常驻 1426 MB、加载约 12 秒；仅在需要完整标点且内存充裕时使用。';
+  }
+
   function optionList(items, selected) {
     return items
       .map(function (it) {
@@ -45,6 +73,8 @@
       const mode = a.input_mode || 'manual';
       const selectedMode = INPUT_MODES.find(function (m) { return m.value === mode; }) || INPUT_MODES[0];
       const idleExit = a.idle_exit_seconds != null ? String(a.idle_exit_seconds) : '300';
+      const idleRelease = a.idle_release_seconds != null ? String(a.idle_release_seconds) : '0';
+      const engine = (a.backend_engine === 'sensevoice' || a.backend_engine === 'paraformer_onnx') ? a.backend_engine : 'funasr';
       const optSwitch = function (label, on, id, key) {
         return '<span class="opt-item"><span class="opt-label">' + A.esc(label) + '</span>' +
           '<span class="switch' + (on ? ' on' : '') + '" id="' + id + '" data-switch-key="' + key + '"></span></span>';
@@ -74,6 +104,7 @@
         '<div class="group-title">模型</div>' +
         '<div class="model-row">' +
         '<span class="model-label">麦克风</span>' +
+        C.info('只列出 Windows 判定为「在线」的麦克风（与系统设置一致）；插拔设备后点「刷新」。留空则跟随 Windows 默认输入。', '麦克风列表说明') +
         '<select class="select" id="asr-device">' +
         '<option value=""' + (a.device_name ? '' : ' selected') + '>跟随系统默认输入</option>' +
         (a.devices || []).map(function (d) {
@@ -87,7 +118,12 @@
         A.esc((a.devices || []).length ? '共 ' + a.devices.length + ' 个在线设备' : '未检测到在线麦克风') +
         '</span>' +
         '</div>' +
-        '<div class="mode-caption">只列出 Windows 判定为「在线」的麦克风（与系统设置一致）；插拔设备后点「刷新」。留空则跟随 Windows 默认输入。</div>' +
+        '<div class="model-row">' +
+        '<span class="model-label">识别引擎</span>' +
+        '<select class="select" id="asr-engine">' + optionList(ENGINE_OPTIONS, engine) + '</select>' +
+        C.info(engineCaption(engine), '识别引擎说明', { id: 'asr-engine-info' }) +
+        '<span class="hint-inline" id="asr-engine-status">' + A.esc(engine === 'sensevoice' ? '推荐' : (engine === 'paraformer_onnx' ? '省内存' : '完整标点')) + '</span>' +
+        '</div>' +
         '<div class="model-row">' +
         '<span class="model-label">识别模型</span>' +
         '<select class="select" id="asr-model">' + (models.length ? optionList(models, a.local_model) : '<option value="">未找到语音模型</option>') + '</select>' +
@@ -98,9 +134,13 @@
         '<div class="model-row">' +
         '<span class="model-label">闲置退出</span>' +
         '<select class="select" id="asr-idle-exit">' + optionList(IDLE_EXIT_OPTIONS, idleExit) + '</select>' +
-        '<span class="hint-inline">超时后释放约 2GB 内存</span>' +
+        C.info('超时后释放全部内存。闲置超时后语音进程退出以释放内存，下次识别需重新加载（约 2 秒）；选「常驻」则一直驻留到关闭程序。', '闲置退出说明') +
         '</div>' +
-        '<div class="mode-caption">闲置超时后语音进程退出以释放内存，下次识别需重新加载（约 11~14 秒）；选「常驻」则一直驻留到关闭程序。</div>' +
+        '<div class="model-row">' +
+        '<span class="model-label">闲置释放模型</span>' +
+        '<select class="select" id="asr-idle-release">' + optionList(IDLE_RELEASE_OPTIONS, idleRelease) + '</select>' +
+        C.info('进程保留，占用降到约 60 MB。闲置后先卸载模型、保留语音进程：占用从 338 MB 降到 60 MB，下次识别约 1.3 秒（比进程重启快约 0.7 秒）。设得比「闲置退出」更短才有意义。', '闲置释放模型说明') +
+        '</div>' +
         '<div class="mode-divider"></div>' +
         '<div class="group-title">输出与显示</div>' +
         '<div class="opt-group">' +
@@ -132,7 +172,8 @@
           C.btn("💾 保存修改", { tone: "primary", size: "sm", id: "asr-save-btn" }) +
           C.btn("📋 复制结果", { tone: "success", size: "sm", id: "asr-copy-btn" }) +
           C.btn("🗑️ 清空", { tone: "warn", size: "sm", id: "asr-clear-btn" }) +
-          "</div>"
+          "</div>" +
+          '<div class="hint-inline" id="asr-copy-msg" role="status"></div>'
       );
 
       return card2 + card3 + settings;
@@ -142,6 +183,7 @@
       const talkBtn = A.qs("#talk-btn", root);
       const talkStatus = A.qs("#talk-status", root);
       const output = A.qs("#asr-output", root);
+      const copyMsg = A.qs("#asr-copy-msg", root);
       const saveBtn = A.qs("#asr-save-btn", root);
       const editBtn = A.qs("#asr-edit-btn", root);
       /* 最近一次模型原始输出；用户编辑后用它做 diff 学习 */
@@ -225,6 +267,7 @@
        A.on(A.qs('#asr-segment-silence', root), 'change', function (e) { saveOption('segment_silence_ms', Number(e.target.value), e.target); });
        A.on(A.qs('#asr-turn-silence', root), 'change', function (e) { saveOption('turn_silence_ms', Number(e.target.value), e.target); });
        A.on(A.qs('#asr-idle-exit', root), 'change', function (e) { saveOption('idle_exit_seconds', Number(e.target.value), e.target); });
+       A.on(A.qs('#asr-idle-release', root), 'change', function (e) { saveOption('idle_release_seconds', Number(e.target.value), e.target); });
 
        /* ---- 麦克风设备：启动时由后端枚举，插拔后手动刷新 ---- */
        const deviceStatus = A.qs('#asr-device-status', root);
@@ -327,10 +370,33 @@
       A.on(talkBtn, 'pointerup', stopRec);
       A.on(talkBtn, 'pointercancel', stopRec);
       A.on(talkBtn, 'lostpointercapture', stopRec);
-      A.on(window, 'blur', stopRec);
-      A.on(document, 'visibilitychange', function () { if (document.hidden) stopRec(); });
+      /* 这两个挂在 window/document 上，**必须用 onScoped**（KB-PERF-024）：
+         裸 A.on 注册不进页面作用域，切页后监听永远留着，
+         闭包扣着整页 DOM → 每进一次语音页泄漏一份，
+         而且一次 blur 会触发多次 stopRec。 */
+      A.onScoped(window, 'blur', stopRec);
+      A.onScoped(document, 'visibilitychange', function () { if (document.hidden) stopRec(); });
 
       /* ---- 配置变更 ---- */
+       // 切换识别引擎：与 local_model 分开存，切回时仍记得原选定的模型。
+       A.on(A.qs("#asr-engine", root), "change", function (e) {
+         const selected = (e.target.value === 'sensevoice' || e.target.value === 'paraformer_onnx') ? e.target.value : 'funasr';
+         const engineInfo = A.qs('#asr-engine-info', root);
+         A.bridge.call("set_config", { section: "asr", key: "backend_engine", value: selected }).then(function (res) {
+           if (!res.ok) {
+             e.target.value = A.state.asr.backend_engine || 'funasr';
+             setTalkStatus(res.error, false);
+             return;
+           }
+           A.state.asr.backend_engine = selected;
+           if (engineInfo) engineInfo.dataset.tip = engineCaption(selected);
+           const status = A.qs('#asr-engine-status', root);
+           if (status) status.textContent = selected === 'sensevoice' ? '推荐' : (selected === 'paraformer_onnx' ? '省内存' : '完整标点');
+           if (modelStatus) modelStatus.textContent = "已切换引擎，下次开始时加载";
+           setTalkStatus('已切换到 ' + (selected === 'sensevoice' ? 'SenseVoice' : (selected === 'paraformer_onnx' ? 'Paraformer ONNX' : 'Paraformer-PyTorch')), true);
+         });
+       });
+
        A.on(A.qs("#asr-model", root), "change", function (e) {
          const selected = e.target.value;
          A.bridge.call("set_config", { section: "asr", key: "local_model", value: selected }).then(function (res) {
@@ -354,6 +420,7 @@
        });
 
        A.on(A.qs("#asr-copy", root), "switchchange", function (e) {
+         A.state.asr.copy_to_clipboard = e.detail.on;
          A.bridge.call("set_config", { section: "asr", key: "copy_to_clipboard", value: e.detail.on });
        });
        A.on(A.qs('#asr-auto-input', root), 'switchchange', function (e) {
@@ -384,7 +451,7 @@
         }
         if (quiet) return;
         if (on) {
-          output.focus();
+          output.focus({ preventScroll: true });
           setTalkStatus("编辑中 · 改完点「保存修改」学习词库");
         } else {
           setTalkStatus("已锁定 · 结果框只读，可复制");
@@ -398,41 +465,84 @@
       /* 初始为只读（静默，不覆盖页面下方的「就绪」提示） */
       setEditing(false, true);
 
+      /* 复制结果框的近处反馈：顶部状态栏离得远，复制失败也必须让用户看见。 */
+      function setCopyMsg(text, ok) {
+        if (!copyMsg || !copyMsg.isConnected) return;
+        copyMsg.textContent = text || "";
+        copyMsg.style.color = ok ? '#63c9b1' : '#efb46b';
+      }
+
       A.on(A.qs("#asr-copy-btn", root), "click", function () {
-        if (!output || !output.value) return;
-        /* QWebEngine 里 navigator.clipboard 常被权限拦掉，统一走 Python 剪贴板 */
+        if (!output || !output.value) {
+          setCopyMsg("没有可复制的识别结果", false);
+          setTalkStatus("没有可复制的识别结果", false);
+          return;
+        }
+        /* QWebEngine 里 navigator.clipboard 常被权限拦掉，统一走 Python 剪贴板。
+           失败必须如实提示：旧代码在异步回调里用选区加复制命令兜底，
+           此时已无用户手势必然无效，却仍显示「已复制」骗用户。 */
         A.bridge.call("copy_text", { text: output.value }).then(function (res) {
-          if (!res || !res.ok) {
-            output.select();
-            try {
-              document.execCommand("copy");
-            } catch (err) {
-              /* ignore */
-            }
+          if (res && res.ok) {
+            setCopyMsg("已复制识别结果", true);
+            setTalkStatus("已复制识别结果", false);
+          } else {
+            const err = (res && res.error) || "未知原因";
+            setCopyMsg("❌ 复制失败：" + err, false);
+            setTalkStatus("❌ 复制失败：" + err, false);
           }
-          setTalkStatus("已复制识别结果");
+        }).catch(function (err) {
+          const msg = String((err && err.message) || err);
+          setCopyMsg("❌ 复制失败：" + msg, false);
+          setTalkStatus("❌ 复制失败：" + msg, false);
         });
       });
 
       A.on(A.qs("#asr-clear-btn", root), "click", function () {
         if (output) output.value = "";
+        setCopyMsg("", true);
       });
 
       /* ---- 后端推送：录音状态 / 识别结果 ---- */
-       function applyVoiceState(msg) {
-         if (!talkBtn.isConnected) return;
-         voiceState = msg;
-          if (msg.model_status && modelStatus) modelStatus.textContent = msg.model_status;
-         talkBtn.disabled = false;
-         if (loadBtn) loadBtn.disabled = !!msg.busy;
-         modelSelect.disabled = !!msg.busy;
-         modeStart.disabled = !!msg.busy || savingMode;
-         modeStop.disabled = !['starting', 'recording'].includes(msg.phase);
-         root.querySelectorAll('[name="asr-input-mode"], #asr-segment-silence, #asr-turn-silence').forEach(function (el) { el.disabled = !!msg.busy; });
-         if (deviceSelect) deviceSelect.disabled = !!msg.busy;
-         root.querySelectorAll('.mode-option').forEach(function (option) { option.classList.toggle('disabled', !!msg.busy); });
-         setTalkStatus(msg.source === 'float' && msg.busy ? '悬浮窗任务进行中 · 按住此按钮可接管' : (msg.text || '就绪 · 松开自动识别'), msg.recording && msg.source === 'button');
-       }
+      /* applyVoiceState 的脏检查缓存（KB-PERF-041）。
+         `asr-state` 在录音期间是 1 Hz 心跳，原来每次心跳都做两次**整页**
+         querySelectorAll + 一批无条件 DOM 写入；状态没变时纯属白做。
+         这里缓存节点列表（页面挂载后不会变）并用状态签名短路。 */
+      let voiceSig = null;
+      let gatedInputs = null;
+      let modeOptions = null;
+
+      function applyVoiceState(msg) {
+        if (!talkBtn.isConnected) return;
+
+        voiceState = msg;
+
+        /* 签名覆盖所有会影响显示的字段。心跳里高频变化的是 text
+           （「已用 X 秒」之类），它变化时仍会重写状态栏；
+           而按钮禁用态、模式列表这些录音中不变的部分会被跳过。 */
+        const sig = [
+          !!msg.busy, msg.phase || '', msg.text || '', msg.source || '',
+          !!msg.recording, msg.model_status || '', !!savingMode,
+        ].join('\u0001');
+        if (sig === voiceSig) return;
+        voiceSig = sig;
+
+        if (msg.model_status && modelStatus) modelStatus.textContent = msg.model_status;
+
+        talkBtn.disabled = false;
+        if (loadBtn) loadBtn.disabled = !!msg.busy;
+        modelSelect.disabled = !!msg.busy;
+        modeStart.disabled = !!msg.busy || savingMode;
+        modeStop.disabled = !['starting', 'recording'].includes(msg.phase);
+        if (!gatedInputs) {
+          gatedInputs = root.querySelectorAll('[name="asr-input-mode"], #asr-segment-silence, #asr-turn-silence');
+        }
+        gatedInputs.forEach(function (el) { el.disabled = !!msg.busy; });
+        if (deviceSelect) deviceSelect.disabled = !!msg.busy;
+        if (!modeOptions) modeOptions = root.querySelectorAll('.mode-option');
+        modeOptions.forEach(function (option) { option.classList.toggle('disabled', !!msg.busy); });
+
+        setTalkStatus(msg.source === 'float' && msg.busy ? '悬浮窗任务进行中 · 按住此按钮可接管' : (msg.text || '就绪 · 松开自动识别'), msg.recording && msg.source === 'button');
+      }
        A.bridge.on('asr-state', applyVoiceState);
        A.bridge.call('asr_state', {}).then(applyVoiceState).catch(function () {});
 
@@ -443,8 +553,22 @@
         /* 正在编辑说明用户还没保存改动：此时不能动 lastRaw，
            否则 diff 基准被冲掉、已改的词学不到。内容仍然追加（保持旧 UI 行为）。 */
         const editing = output.readOnly === false;
+        /* 整串重设 value 会丢选区/光标，并把滚动条无条件拉到底：
+           写入前记下焦点、选区与滚动位置，写入后按原状态恢复。 */
+        const focused = document.activeElement === output;
+        const selStart = output.selectionStart;
+        const selEnd = output.selectionEnd;
+        const prevTop = output.scrollTop;
+        const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight <= 2;
         output.value = output.value ? output.value + "\n" + msg.text : msg.text;
-        output.scrollTop = output.scrollHeight;
+        if (focused) {
+          output.setSelectionRange(selStart, selEnd);
+        }
+        if (atBottom) {
+          output.scrollTop = output.scrollHeight;
+        } else {
+          output.scrollTop = prevTop;
+        }
         /* 记住模型原始输出，供「保存修改」比对学习。
            只用最近一次结果，避免多段累积后 diff 失准。 */
         if (!editing) lastRaw = msg.text;

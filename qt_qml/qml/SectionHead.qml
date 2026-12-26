@@ -1,0 +1,44 @@
+import QtQuick
+import "."
+
+/* 分区标题行：标题 + 说明悬浮提示 + 右侧一条细分隔线。
+   尺寸取 layout.css 的 .section-head：标题 13px；说明收进标题右侧 InfoTip。 */
+Item {
+    id: root
+
+    property string title: ""
+    property string desc: ""
+
+    implicitWidth: 400
+    implicitHeight: 20
+
+    Text {
+        id: st
+        text: root.title
+        font.family: Theme.fontText
+        font.pixelSize: 13
+        font.weight: Font.DemiBold
+        color: Theme.textSecondary
+        anchors.left: parent.left
+        anchors.baseline: parent.top
+        anchors.baselineOffset: 16
+    }
+
+    InfoTip {
+        id: tip
+        text: root.desc
+        anchors.left: st.right
+        anchors.leftMargin: text !== "" ? 6 : 0
+        anchors.verticalCenter: st.verticalCenter
+    }
+
+    Rectangle {
+        height: 1
+        color: Theme.cardStroke
+        anchors.left: tip.right
+        anchors.leftMargin: tip.text !== "" ? 8 : 0
+        anchors.right: parent.right
+        anchors.verticalCenter: st.verticalCenter
+        anchors.verticalCenterOffset: 2
+    }
+}

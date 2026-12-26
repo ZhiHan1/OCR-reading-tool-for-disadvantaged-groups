@@ -144,13 +144,16 @@ def _stop_loop(self):
 | 框选后毫无反应 | 缺少 `QApplication` 导入，`select()` 抛 `NameError` 被适配器吞成 `None` | 补导入 + 入口守门测试 |
 | 框选后返回 None | 先关窗再退事件循环 | 调换顺序 |
 | 测试全绿但实机失败 | 测试直接调 `on_press/on_release`，绕过了 `select()` 入口 | 测试必须调真实入口 |
+| 新 QML 界面框选「完全没有遮罩」 | `QT_QPA_DISABLE_REDIRECTION_SURFACE=1` 让遮罩窗口带 `WS_EX_NOREDIRECTIONBITMAP`，QWidget 光栅内容无处上屏 | 建窗瞬间摘掉该变量再还原（KB-SEL-007） |
 
 ### 7.2 验证方法
 
-**结构测试**（`tests/test_selector.py`，6 例，全部真实调用 `select()`）
+**结构测试**（`tests/test_selector.py`，8 例：6 例真实调用 `select()` + 2 例守住 KB-SEL-007）
 
 - 入口能返回 bbox；反向拖动归一化；
-- 副屏（负坐标 + 不同 DPR）；取消返回 None；3px 误触取消；结束后无残留窗口。
+- 副屏（负坐标 + 不同 DPR）；取消返回 None；3px 误触取消；结束后无残留窗口；
+- 建遮罩原生窗口那一刻环境变量必须缺席、建完必须还原；遮罩 HWND 不得带
+  `WS_EX_NOREDIRECTIONBITMAP`（反向验证：去掉修复调用应 2 项 FAIL）。
 
 **坐标注入式实机验证**
 
@@ -161,7 +164,9 @@ def _stop_loop(self):
 - 显示器可能开了 HDR：Qt `grabWindow` 与 PIL `ImageGrab` 存在稳定色彩差异（MAD≈20），
   所以比较用**去均值相关系数**，阈值 0.85，不要用逐像素绝对差。
 
-**反向验证**：把 `QApplication` 导入回退，6 个用例应有 4 个 FAIL——证明测试有效。
+**反向验证**：把 `QApplication` 导入回退，早期 6 个用例中应有 4 个 FAIL——证明测试有效。
+KB-SEL-007 的两项守门测试同样做过反向验证：移除修复调用后 2 项 FAIL
+（`AssertionError: 2097152 != 0 : 遮罩窗口带了 WS_EX_NOREDIRECTIONBITMAP（ex=0x00200088）`）。
 
 ### 7.3 相关配置
 
@@ -173,3 +178,83 @@ selector:
   selection_width: 2
   show_info: false           # 是否绘制尺寸提示
 ```
+
+## 8. 只在新 QML 界面里遮罩不上屏（KB-SEL-007）
+
+### 8.1 现象
+
+新 QML 界面（`py -3.14 -m qt_qml.main`）点「功能1·触发」框选：鼠标能拖、Esc 能取消、
+`select()` 返回的坐标完全正确，`paintEvent` 也在跑——但**屏幕上一点暗化都没有**。
+同一个 `qt_ui/selector.py` 在 Web 版界面里表现正常。
+
+### 8.2 根因（实测，Qt 6.12 / Win11 / 1920×1200 @125%）
+
+`qt_qml/main.py:26` 为了让 DWM Mica 不被白色重定向表面盖住，设了
+
+```python
+os.environ.setdefault("QT_QPA_DISABLE_REDIRECTION_SURFACE", "1")
+```
+
+Qt 的 windows 平台插件会因此给**该进程内每一个顶层窗口**加上
+`WS_EX_NOREDIRECTIONBITMAP`（实测 exstyle `0x00200088`）。这个样式位的语义是
+「本窗口不需要 DWM 重定向表面」——只有 DirectComposition（`QQuickWindow`）能在
+没有它的情况下呈现内容。而遮罩是 **QWidget + QPainter 光栅绘制 +
+`WA_OpaquePaintEvent`**，它的像素只能通过重定向表面上屏，于是：
+
+| 环节 | 表现 |
+| --- | --- |
+| 窗口创建 | 成功，`IsWindowVisible=True`、`cloaked=0` |
+| 鼠标事件 | 正常到达遮罩 |
+| `paintEvent` | 正常执行 |
+| `select()` | 返回正确物理 bbox |
+| 屏幕像素 | **完全不变** |
+
+### 8.3 为什么不能"事后修正"
+
+- 窗口创建后用 `SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex & ~0x00200000)` **被 Windows
+  拒绝**：返回 0，`GetLastError()=87`（`ERROR_INVALID_PARAMETER`）。同一窗口上清除
+  `WS_EX_TOOLWINDOW` 却能成功，所以不是权限或参数类型问题——该样式位确实只能在
+  建窗时决定。
+- 直接删掉环境变量也不行：主窗口失去重定向表面后，Mica 被白色表面盖住，QML 变成
+  **白底白字**（实测截图 `p23_main.png`）。
+
+### 8.4 现行修法
+
+Qt 在**每次建窗时各读一次**该环境变量（实测：摘掉后新建的窗口 `ex=0x00000088`，
+恢复后新建的又是 `0x00200088`），所以在建遮罩窗口的那一瞬间临时摘掉、建完立刻还原：
+
+```python
+# qt_ui/selector.py
+_REDIRECTION_ENV = "QT_QPA_DISABLE_REDIRECTION_SURFACE"
+
+def _create_native_window_without_redirection_flag(widget) -> None:
+    prev = os.environ.pop(_REDIRECTION_ENV, None)
+    try:
+        widget.setAttribute(Qt.WA_NativeWindow, True)
+        widget.winId()          # 触发真实 HWND 创建
+    finally:
+        if prev is not None:
+            os.environ[_REDIRECTION_ENV] = prev
+```
+
+`_ScreenShade.__init__` 在设完窗口属性后立即调用它。结果：
+
+- 遮罩窗口 `ex=0x00000088`（普通窗口，正常上屏）；主窗口仍是 `0x00200100`
+  （含样式位、`backdrop` 回读 2），Mica 不受影响；
+- Web 版没有设该环境变量，`pop` 返回 `None`，行为完全不变。
+
+### 8.5 这条坑的一般教训
+
+> **进程级的环境变量会污染另一条渲染路径。**
+> 「功能全对但视觉全无」时，先量像素（`ImageGrab` 取一块区域算 luma），
+> 不要相信 `paintEvent` 计数——给 `paintEvent` 打桩本身就会改变绘制时序，
+> 之前所有基于计数的对照实验结论都因此作废。
+
+定位数据（同一台机器，同一段脚本，只看 luma）：
+
+| 环境 | 基准 luma | 遮罩期间 luma |
+| --- | --- | --- |
+| 纯 `QApplication`，无 env | 211.0 | **62.1** |
+| `QApplication` + QML 普通窗口，无 env | 211.7 | **62.2** |
+| `make_app()` + `Main.qml`（env=1） | 211.2 | **212.3** |
+| 纯 `QApplication` + 仅设 env | 211.9 | **211.0** |

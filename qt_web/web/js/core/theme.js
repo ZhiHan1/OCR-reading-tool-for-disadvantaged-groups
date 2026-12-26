@@ -12,6 +12,11 @@
 
   const A = window.APP;
   const root = document.documentElement;
+  /* 主题变化订阅者列表。
+     **当前没有订阅者**（KB-PERF-041 清理时确认：全仓无 `.subscribe(` 调用），
+     `subscribe()` 已在同批删除。主题变化通过 `A.bridge.emit("theme-changed")`
+     广播给页面，这里保留一个空数组让 `notify()` 无需特判——
+     将来若要内部订阅，把 `subscribe` 加回来即可（实现已记录在 git 历史）。 */
   const subs = [];
 
   function current() {
@@ -37,15 +42,6 @@
   const theme = {
     current: current,
     frostOn: frostOn,
-
-    /* 订阅主题变化：fn({theme, frost}) */
-    subscribe: function (fn) {
-      subs.push(fn);
-      return function () {
-        const i = subs.indexOf(fn);
-        if (i >= 0) subs.splice(i, 1);
-      };
-    },
 
     set: function (mode, silent) {
       if (mode === "light") root.setAttribute("data-theme", "light");

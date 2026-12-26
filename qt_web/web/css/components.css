@@ -173,3 +173,45 @@
   textarea.ta[readonly] { color: var(--t2); cursor: default; }
   textarea.ta[readonly]:focus { border-color: var(--line); background: var(--input-bg); }
   textarea.ta.editing { border-color: var(--cyan); background: var(--focus-bg); }
+
+  /* ===== 自绘悬浮提示（tooltip） =====
+     触发器是真实按钮（可 Tab 聚焦），浮层挂在 body 下（z-index 高于弹窗与 toast）。
+     正文 ≥12.5px 且用 --t1/--t2，保证低视力用户也能看清；
+     全局 user-select:none 是产品要求，这里不放开文本选择。 */
+  .info-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; padding: 0; flex-shrink: 0;
+    border-radius: 50%; border: 1px solid var(--line-strong);
+    background: transparent; color: var(--t2);
+    font-size: 12px; line-height: 1; font-weight: 700;
+    cursor: help; vertical-align: middle;
+    transition: color .15s, border-color .15s, background .15s;
+  }
+  .info-btn:hover,
+  .info-btn:focus-visible {
+    color: var(--t1); border-color: var(--cyan);
+    background: var(--glass-2);
+  }
+  .info-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+  #tip-pop {
+    position: fixed; z-index: 10000;
+    max-width: 320px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line-strong);
+    background: var(--modal-bg);
+    color: var(--t1);
+    box-shadow: var(--sh-lg);
+    font-size: 12.5px;
+    line-height: 1.5;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    pointer-events: auto;
+    opacity: 0;
+    transition: opacity .12s ease;
+  }
+  #tip-pop.show { opacity: 1; }
+  @media (prefers-reduced-motion: reduce) {
+    #tip-pop { transition: none; }
+  }

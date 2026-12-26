@@ -69,9 +69,7 @@ class GameModeController(ScanModeController):
 
         # ---- 画面里没文字 ----
         if not text:
-            # 上一句候选还没读就消失了（对话切换）：补读
-            if self._candidate:
-                self._speak_new(self._candidate)
+            # 未确认候选直接丢弃（可能是 OCR 抖动/淡出中间态），不补读。
             self._candidate = ""
             self._candidate_count = 0
             return
@@ -102,7 +100,9 @@ class GameModeController(ScanModeController):
         # 记录完整文本到历史，供后续增量判断
         self.history.add(full_text)
 
-        # 显示并朗读新增部分；返回 True 表示翻译已接管，不再朗读原文
-        if self._show_result(new_part):
-            return
-        self.tts.speak(new_part)
+        # 控制台输出扫描结果（KB-GOT-016）：这里是「文本已稳定、确认朗读」的
+        # 唯一出口，所以只在这里打印，打字机中途的抖动不会刷屏。
+        print(f"[{self.LABEL}] 扫描结果: {full_text}", flush=True)
+
+        # 显示并朗读新增部分（翻译接管时 `_speak` 不朗读，E/KB-PERF-044）
+        self._speak(new_part)

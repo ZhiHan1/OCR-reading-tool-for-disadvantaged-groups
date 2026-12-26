@@ -8,6 +8,7 @@
 """
 import os
 import sys
+import threading
 import time
 
 # 保证以模块方式直接运行也能 import 项目根目录的包
@@ -25,12 +26,20 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QToolButton, Q
 
 from core.config_manager import get_config
 from controllers.app_controller import AppController
-from controllers.translation_manager import TranslationManager
+from controllers.modes import ATTR_TO_MODE, queue_mode_default
+from controllers.translation_manager import (
+    MANUAL_MODE,
+    STALE_DROP_MODES,
+    TranslationManager,
+)
 from qt_ui.bridge import QtResultRouter, SignalBridge
 from qt_ui.selector import QtRegionSelector
 from qt_ui.selector_adapter import QtSelectorAdapter
 from qt_web import api as api_module
+from qt_web import window_topmost
 from qt_web.api import WebApi
+from qt_web.hotkey_engine import HotkeyEngine
+from qt_web.modes import enabled_map, queue_mode_map
 from utils.system_tray import SystemTray
 from qt_web.power_monitor import PowerMonitor
 from qt_web.voice_session import VoiceSession
@@ -39,8 +48,45 @@ from utils.paths import resource_root
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
-# 页面模式 -> AppController 属性名
-SCAN_ATTRS = {"func3": "func3", "manga_mode": "manga", "game_mode": "game"}
+# **AppController 属性名 -> 页面模式**（KB-PERF-038）。
+#
+# 唯一来源是 `controllers/modes.py::ATTR_TO_MODE`（KB-PERF-044 D）；第 29 行
+# 导入后本模块即可用，历史 `from qt_web.main import ATTR_TO_MODE` 的调用方
+# 也照旧可用（`controllers.modes` 里的定义会经由本模块再导出）。
+# ⚠ 与 `qt_web/api.py` 的 `MODE_TO_ATTR` 是**反方向**（那个是模式 -> 属性），
+# 历史上两者同名 `SCAN_ATTRS` 且反义，已重命名区分。
+
+# Q4（KB-PERF-043）：关闭链末段并行收尾的总预算（秒）。
+SHUTDOWN_PARALLEL_BUDGET = 2.5
+
+
+def run_shutdown_steps(steps, budget=SHUTDOWN_PARALLEL_BUDGET):
+    """并行执行关闭收尾步骤（Q4，KB-PERF-043）。
+
+    关闭链末段的 ``translation_manager.stop_worker()``（join ≤2.0 s）、
+    ``app.shutdown()``（扫描线程共享 2.0 s + ``tts.stop()`` ≤1.5 s）与
+    ``tray.stop()``（join ≤1.0 s）互不依赖；串行最坏约 6.5 s。进程结尾
+    本来就是 ``os._exit(0)``，逐个等待纯属浪费。这里每个步骤各起一个
+    daemon 线程并发执行，主线程只等共享预算 ``budget`` 秒；单步异常各自
+    吞掉，不影响其它步骤。返回主线程实际等待秒数（便于测量/测试）。
+    """
+    started = time.monotonic()
+
+    def _run(fn):
+        try:
+            fn()
+        except Exception:
+            pass
+
+    threads = []
+    for fn in steps:
+        thread = threading.Thread(target=_run, args=(fn,), daemon=True)
+        thread.start()
+        threads.append(thread)
+    deadline = started + budget
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    return time.monotonic() - started
 
 
 class VoiceGlyph(QWidget):
@@ -115,7 +161,20 @@ class VoiceGlyph(QWidget):
 
 
 class VoiceFloatWindow(QWidget):
-    """置顶的紧凑麦克风窗，点击一次录音，再点一次停止识别。"""
+    """置顶的紧凑麦克风窗，点击一次录音，再点一次停止识别。
+
+    「始终置顶」由 `qt_web/window_topmost.py` 保证（KB-WEB-011）：
+
+    实测 Qt 的 `WindowStaysOnTopHint` 样式本身很稳（hide/show、主窗口
+    最小化、拖动都不丢 `WS_EX_TOPMOST`），丢的是**在 topmost 带里的位置**。
+    本窗口是 `WA_ShowWithoutActivating` + `NOACTIVATE`，点击不会让 Windows
+    抬升 z 序，所以一旦被另一个置顶窗口（播放器、录屏、字幕浮层）压住，
+    用户点多少次都回不来。
+
+    修法不用定时轮询（那是「两个置顶窗互相抢 z 序」的死路），而是**事件驱动**：
+    别的应用抢前台、别的顶层窗口新出现、系统唤醒、屏幕变化时才检查一次，
+    并且只在自己真的被**其他进程**的置顶窗盖住时才重申置顶。
+    """
 
     status_signal = Signal(str)
     level_signal = Signal(float)
@@ -128,6 +187,7 @@ class VoiceFloatWindow(QWidget):
         self._press_pos = None
         self._dragging = False
         self._positioned = False
+        self._topmost_watcher = window_topmost.ForegroundWatcher(self._keep_on_top)
         self.setObjectName("voiceFloat")
         self.setFixedSize(88, 100)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -172,6 +232,37 @@ class VoiceFloatWindow(QWidget):
             self._positioned = True
         self.show()
         self.raise_()
+        self._ensure_on_top(force=True)
+        self._topmost_watcher.start()
+
+    def hide(self):
+        # 隐藏时停掉钩子，不可见期间不为别的前台切换白跑判定。
+        self._topmost_watcher.stop()
+        super().hide()
+
+    def stop_topmost_guard(self):
+        """退出时显式卸载 WinEvent 钩子（钩子对象比窗口活得久）。"""
+        self._topmost_watcher.stop()
+
+    def _keep_on_top(self):
+        """事件回调：被别的进程置顶窗盖住时才重申（事件已做合并，这里很轻）。"""
+        if not self.isVisible() or self._dragging:
+            # 拖动中位置每秒变几十次，松手时另有一次强制重申。
+            return
+        self._ensure_on_top()
+
+    def _ensure_on_top(self, force=False):
+        """重申置顶：只在样式丢失或被置顶窗口遮挡时动手（KB-WEB-011）。"""
+        try:
+            hwnd = int(self.winId())
+        except Exception:  # noqa: BLE001
+            return
+        if force:
+            window_topmost.raise_topmost(hwnd)
+            return
+        action = window_topmost.ensure_visible_on_top(hwnd)
+        if action in ('restyle', 'raise'):
+            print(f'[悬浮窗] 重新置顶（{action}）')
 
     def set_recording(self, recording):
         self.glyph.set_state('recording' if recording else 'idle')
@@ -229,6 +320,9 @@ class VoiceFloatWindow(QWidget):
             self._dragging = False
             self.button.setDown(False)
             watched.releaseMouse()
+            # 拖动过就立刻重申一次置顶：拖动过程中的 move() 会把窗口
+            # 重新送回普通 z 序位置，等守卫定时器发现会有明显延迟。
+            self._ensure_on_top(force=True)
             if click:
                 self.button.click()
             return True
@@ -312,35 +406,33 @@ class WebMainWindow(QMainWindow):
 
         # 休眠唤醒后 PortAudio 设备表过期，录音会「打开成功但采到静音」。
         # 这里监听 Windows 电源广播，唤醒时重启语音工作进程以重建设备表。
+        # 键盘钩子同样会被系统在休眠后摘掉，所以一并重建（KB-HK-001/KB-WEB-011）。
         self.power_monitor = PowerMonitor(self)
         self.power_monitor.resumed.connect(self.voice.handle_system_resume)
 
+        # S1（KB-PERF-043）：这里**不再**提前触碰 app.tts_service /
+        # app.translation_service —— 按属性访问会强制构造懒成员（TTS 服务、
+        # 四个翻译后端的 import_module）。tts 当前不参与翻译流程，直接不传；
+        # 翻译服务给惰性工厂，首次真正翻译时才构造。
         self.translation_manager = TranslationManager(
             self.config,
-            self.app.tts_service,
-            translation_service=self.app.translation_service,
+            translation_service_factory=lambda: self.app.translation_service,
         )
 
         self.bridge = SignalBridge()
         self.router = QtResultRouter(
             self.config,
             self.translation_manager,
-            self.app.tts_service,
-            self._get_noop_widget,
         )
         self.bridge._router = self.router
 
         # 注入 Qt 选区（替换后端 tkinter selector）
         self.app.screenshot_service.selector = QtSelectorAdapter(lambda: QtRegionSelector())
 
-        # 功能开关 / 队列模式
-        self._enabled = {
-            m: bool(self.config.get("ui", f"{m}_enabled", default=True)) for m in ("func1", "func2", "func3", "manga", "game")
-        }
-        self._queue_mode = {
-            "func1": bool(self.config.get("tts", "func1_queue_mode", default=True)),
-            "func2": bool(self.config.get("tts", "func2_queue_mode", default=True)),
-        }
+        # 功能开关 / 队列模式：清单与读取逻辑统一在 `controllers/modes.py` +
+        # `qt_web/modes.py`（KB-PERF-044 D），不在这里写字面量或默认值。
+        self._enabled = enabled_map(self.config)
+        self._queue_mode = queue_mode_map(self.config)
         self._closing = False
 
         # ---------- Web UI ----------
@@ -369,9 +461,25 @@ class WebMainWindow(QMainWindow):
             self.voice_float.show_near_corner()
 
         # ---------- 快捷键 ----------
-        self._hotkey_hooks = []
+        #
+        # 采集层改成自带钩子的 HotkeyEngine（KB-HK-001）：keyboard 库把钩子
+        # 句柄藏在局部变量里，既不能重装也拿不到失效信号，长期运行/休眠
+        # 唤醒后钩子会被系统静默摘掉，表现为「快捷键突然全失效」。
+        self.hotkey_engine = HotkeyEngine(self)
         self._hotkey_paused = False
         self.apply_hotkeys()
+        # 唤醒后键盘钩子同样会被系统摘掉（与 PortAudio 设备表同理）。
+        self.power_monitor.resumed.connect(self.hotkey_engine.handle_system_resume)
+
+        # ---------- 悬浮窗置顶（事件驱动，KB-WEB-011） ----------
+        # 唤醒/屏幕增删不会产生「前台切换」事件，但可能让窗口落到别的屏或
+        # 丢失 topmost 位置，所以单独挂一次强制重申。
+        self.power_monitor.resumed.connect(self._reassert_float_topmost)
+        try:
+            QApplication.instance().screenAdded.connect(
+                lambda _screen: self.voice_float._ensure_on_top(force=True))
+        except Exception:  # noqa: BLE001
+            pass
 
         # ---------- 翻译队列 ----------
         self.translation_manager.start_worker()
@@ -394,10 +502,6 @@ class WebMainWindow(QMainWindow):
                 self.setWindowIcon(QIcon(icon))
         except Exception as e:  # noqa: BLE001
             print(f"[UI] 设置窗口图标失败: {e}")
-
-    # ---------- 结果路由需要的一个占位 get_widget ----------
-    def _get_noop_widget(self, _attr):
-        return None
 
     def nativeEvent(self, event_type, message):
         """接收 Windows 原生消息，把休眠唤醒转给 PowerMonitor。
@@ -430,9 +534,8 @@ class WebMainWindow(QMainWindow):
         self.app.func2.on_result = self.bridge.emit_result
         self.app.func2.on_region_changed = lambda has: self.api.push_region("func2", bool(has))
 
-        from qt_web.main import SCAN_ATTRS  # 本模块映射
-
-        for attr, mode in SCAN_ATTRS.items():
+        # 本模块模块级常量，直接用（历史上写成 `from qt_web.main import ...` 自导入）
+        for attr, mode in ATTR_TO_MODE.items():
             controller = getattr(self.app, attr, None)
             if controller is None:
                 continue
@@ -472,6 +575,14 @@ class WebMainWindow(QMainWindow):
     def hide_voice_float(self):
         self.voice_float.set_enabled(False)
         self.voice_float.hide()
+
+    def _reassert_float_topmost(self):
+        """唤醒后强制重申悬浮窗置顶（唤醒不一定伴随前台切换事件）。"""
+        try:
+            if self.voice_float.isVisible():
+                self.voice_float._ensure_on_top(force=True)
+        except Exception:  # noqa: BLE001
+            pass
         return True
 
     def toggle_voice_float_recording(self):
@@ -493,7 +604,8 @@ class WebMainWindow(QMainWindow):
         return bool(self._enabled.get(mode, True))
 
     def queue_mode(self, mode):
-        return bool(self._queue_mode.get(mode, True))
+        # 兜底也读默认表，不再写死 True（KB-PERF-044 F/D）
+        return bool(self._queue_mode.get(mode, queue_mode_default(mode)))
 
     def set_mode_enabled(self, mode, enabled):
         self.config.set("ui", f"{mode}_enabled", value=bool(enabled))
@@ -506,31 +618,18 @@ class WebMainWindow(QMainWindow):
         语音输入已移除快捷键，仅检查 OCR 与朗读快捷键。
         """
         try:
-            from qt_web.hotkeys import normalize_hotkey
+            from qt_web.hotkeys import HOTKEY_KEYS, conflicts, normalize_hotkey
 
             target = normalize_hotkey(value) if str(value).strip() else ""
         except ValueError:
             return None
         if not target:
             return None
-        current = {
-            "func1_trigger": self.config.get("hotkeys", "func1_trigger", default=""),
-            "func2_select": self.config.get("hotkeys", "func2_select", default=""),
-            "func2_read": self.config.get("hotkeys", "func2_read", default=""),
-            "func3_toggle": self.config.get("hotkeys", "func3_toggle", default=""),
-            "func3_reselect": self.config.get("hotkeys", "func3_reselect", default=""),
-            "stop_speak": self.config.get("hotkeys", "stop_speak", default=""),
-        }
-        for k, v in current.items():
-            if k == key:
-                continue
-            try:
-                normalized = normalize_hotkey(v) if str(v).strip() else ""
-            except ValueError:
-                normalized = str(v).strip().lower()
-            if normalized == target:
-                return k
-        return None
+        # 键清单与冲突校验统一走 qt_web/hotkeys.py（KB-PERF-038）：
+        # 原来这里手写 6 键字典 + 逐条 normalize，与 api.py 重复了 3 份。
+        current = {k: self.config.get("hotkeys", k, default="")
+                   for k in HOTKEY_KEYS}
+        return conflicts(current, key, target) or None
 
     def apply_hotkeys(self):
         """按配置注册全局热键（先清理旧的）。"""
@@ -539,19 +638,20 @@ class WebMainWindow(QMainWindow):
         self.pause_hotkeys(False)
 
     def pause_hotkeys(self, paused, clear_only=False):
-        """暂停/恢复全局热键（录制按键时暂停，避免触发功能）。"""
-        import keyboard as _kb
+        """暂停/恢复全局热键（录制按键时暂停，避免触发功能）。
+
+        钩子与存活探针由 `HotkeyEngine` 持有（KB-HK-001）：暂停只是在
+        匹配表里清空绑定，**不卸载键盘钩子**。卸载再装会丢掉系统对钩子的
+        注册，而且录制期间正是用户最需要「按键进到页面」的时候，
+        卸载钩子没有必要。恢复时同时清空按键状态，避免录制时残留的修饰键。
+        """
+        from qt_web.hotkeys import HOTKEY_KEYS
 
         if paused:
             self._hotkey_paused = True
-            for h in self._hotkey_hooks:
-                try:
-                    _kb.remove_hotkey(h)
-                except Exception:
-                    pass
-            self._hotkey_hooks = []
+            self.hotkey_engine.clear()
             return
-        if self._hotkey_paused is False and self._hotkey_hooks:
+        if self._hotkey_paused is False and self.hotkey_engine.bound_count:
             return
         self._hotkey_paused = False
 
@@ -563,14 +663,19 @@ class WebMainWindow(QMainWindow):
             "func3_reselect": lambda: self.api.request("reselect_scan", '{"mode":"func3"}'),
             "stop_speak": lambda: self.api.request("stop_speak", "{}"),
         }
+        # 键清单以 qt_web/hotkeys.HOTKEY_KEYS 为准（KB-PERF-038）：
+        # 这里只多了「动作」，漏写一个键会导致该热键静默失效，
+        # 所以启动时直接核对覆盖完整性。
+        missing = set(HOTKEY_KEYS) - set(mapping)
+        if missing:
+            print(f"[快捷键] 内部错误：以下热键没有绑定动作 {sorted(missing)}")
+        bindings = {}
         for name, fn in mapping.items():
             value = str(self.config.get("hotkeys", name, default="")).strip()
             if not value or value.startswith("mouse:"):
                 continue
-            try:
-                self._hotkey_hooks.append(_kb.add_hotkey(value, fn))
-            except Exception as e:  # noqa: BLE001
-                print(f"[快捷键] 注册 {name}={value} 失败: {e}")
+            bindings[name] = (value, fn)
+        self.hotkey_engine.bind(bindings)
 
     # ---------- 翻译队列轮询 ----------
     def _drain_translations(self):
@@ -582,21 +687,42 @@ class WebMainWindow(QMainWindow):
             return
         if not results:
             return
-        from controllers.translation_manager import MANUAL_MODE
 
-        for result, mode in results:
-            if mode == MANUAL_MODE:
-                # 翻译页：只回填到译文框，不进结果区（与旧 UI _show_manual_translation_result 一致）
-                self.api.push_translate_result(result or "")
-            else:
-                self.api.push_result(f"翻译: {result}", append=True)
-                self.api.push_status("自动翻译完成", "ok")
-                # 朗读翻译结果（与 qt_main 路由行为一致）
-                try:
-                    if self.config.get("translation", f"{mode}_enabled", default=False):
-                        self.app.tts_service.speak(result)
-                except Exception:
-                    pass
+        for outcome in results:
+            # 单条结果出错不能让整轮失败：这些结果已经从队列里取出，
+            # 抛异常就全丢了，表现为「一直卡在翻译中」（2026-12-23 事故）。
+            try:
+                self._deliver_translation(outcome)
+            except Exception as e:  # noqa: BLE001
+                print(f"[翻译] 推送结果失败（{getattr(outcome, 'mode', '?')}）: {e}")
+
+    def _deliver_translation(self, outcome):
+        """把一条翻译结果推给界面，并按模式决定是否朗读
+
+        ``outcome`` 是 ``controllers.translation_manager.TranslationResult``：
+        成功/失败由 ``outcome.ok`` 判别，不再靠「文本为空」反推
+        （KB-PERF-044 A）。
+        """
+        mode = outcome.mode
+        if mode == MANUAL_MODE:
+            # 翻译页：只回填到译文框，不进结果区（与旧 UI _show_manual_translation_result 一致）
+            # 失败时一并带上原因，界面据此结束「正在翻译…」并提示
+            self.api.push_translate_result(outcome.text or "", error=outcome.error)
+            return
+
+        if not outcome.ok:
+            # 自动翻译失败本就不入队（`_report_manual_failure` 只处理手动），
+            # 这里只是让「失败不能当译文念出来」这条契约显式化。
+            return
+
+        self.api.push_result(f"翻译: {outcome.text}", append=True)
+        self.api.push_status("自动翻译完成", "ok")
+        # 朗读翻译结果（与 qt_main 路由行为一致）
+        if not self.config.get("translation", f"{mode}_enabled", default=False):
+            return
+        # 实时字幕（功能3）允许「播出滞后太多就跳过」；
+        # 漫画 / 游戏是顺序阅读的正文，realtime=False 一句不丢。
+        self.app.tts_service.speak(outcome.text, realtime=mode in STALE_DROP_MODES)
 
     # ---------- Qt 槽 ----------
     def _on_result_to_display(self, widget_attr, text, replace):
@@ -626,6 +752,12 @@ class WebMainWindow(QMainWindow):
             return
         self._closing = True
         self.api._model_scan_timer.stop()
+        # Q3（KB-PERF-043）：关闭时先停掉翻译结果轮询，别在收尾阶段还被 120 ms 定时器
+        # 拉起来跑 drain/deliver；原实现到下面才 stop，且漏了 stop_worker 的收尾顺序。
+        try:
+            self._translation_timer.stop()
+        except Exception:
+            pass
         self.cursor_input.timer.stop()
         self.cursor_input.cancel()
         self.voice.close()
@@ -634,33 +766,33 @@ class WebMainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            self._translation_timer.stop()
-        except Exception:
-            pass
-        try:
             self.pause_hotkeys(True)
         except Exception:
             pass
         try:
-            # keyboard 的监听线程可能独立于已注册的 hotkey 句柄存在。
-            # 与旧版 hotkey.cleanup() 的语义一致，退出时彻底摘掉本进程钩子。
+            # 主动卸载钩子（keyboard 库不会做这件事）：残留的死钩子会让
+            # 每一次按键都等满 LowLevelHooksTimeout，整个系统都变卡。
+            self.hotkey_engine.stop()
+        except Exception:
+            pass
+        try:
+            # keyboard 库仍被用来解析键名，它自己的钩子由 unhook_all 清掉。
             import keyboard as _kb
 
             _kb.unhook_all()
         except Exception:
             pass
         try:
-            self.translation_manager.stop_worker()
+            self.voice_float.stop_topmost_guard()
         except Exception:
             pass
-        try:
-            self.app.shutdown()
-        except Exception:
-            pass
-        try:
-            self.tray.stop()
-        except Exception:
-            pass
+        # Q4（KB-PERF-043）：三步收尾互不依赖，并行等待；串行最坏约 6.5 s，
+        # 并行后主线程最多等 SHUTDOWN_PARALLEL_BUDGET（2.5 s）。
+        run_shutdown_steps((
+            self.translation_manager.stop_worker,
+            self.app.shutdown,
+            self.tray.stop,
+        ))
         QApplication.quit()
         # QWebEngine、keyboard 和部分音频后端可能仍有非 Qt 线程。旧版
         # qt_main.py 也采用此兜底，确保点击退出后不留下后台 Python 进程。

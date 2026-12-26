@@ -26,7 +26,7 @@ class _FakeTTS:
     def __init__(self):
         self.calls = []
 
-    def speak(self, text, interrupt=False, dedup=True):
+    def speak(self, text, interrupt=False, dedup=True, realtime=False):
         self.calls.append({"text": text, "interrupt": interrupt, "dedup": dedup})
 
 
@@ -290,5 +290,283 @@ class ConfigDefaultsCacheTest(unittest.TestCase):
         self.assertNotIn("_probe", b)
 
 
+class QueueModeDefaultTest(unittest.TestCase):
+    """``tts.<mode>_queue_mode`` 的默认值只有一处来源：``defaults.yaml``
+    （KB-PERF-044 F）。
+
+    历史缺陷：``qt_web/main.py`` 初始化写 ``default=True``，而
+    ``qt_web/api.py::_apply_current`` 写 ``default=(mode == 'func2')``。当
+    config.yaml 里没有该键时，启动后 func1 是「排队」，设置页一保存就变
+    「打断当前朗读」——同一个键在两个入口读出两个值。
+    """
+
+    def test_defaults_come_from_yaml(self):
+        from core.config_manager import load_defaults
+        from qt_web.api import QUEUE_MODES, queue_mode_default
+
+        tts = load_defaults()["tts"]
+        for mode in QUEUE_MODES:
+            self.assertEqual(
+                queue_mode_default(mode), bool(tts[f"{mode}_queue_mode"]),
+                f"{mode} 的默认值必须与 defaults.yaml 一致",
+            )
+
+    def test_shipped_defaults(self):
+        """锁住产品意图：功能1 打断（false），功能2 排队（true）。"""
+        from qt_web.api import queue_mode_default
+
+        self.assertFalse(queue_mode_default("func1"),
+                         "功能1 默认应「打断当前朗读」")
+        self.assertTrue(queue_mode_default("func2"),
+                        "功能2 默认应「排队朗读」")
+
+    @staticmethod
+    def _slice(src, start, end):
+        """截取 `start` 到 `end`（含）之间的源码片段。"""
+        i = src.index(start)
+        j = src.index(end, i)
+        return src[i:j + len(end)]
+
+    def test_main_init_reads_default_table(self):
+        """main.py 初始化 ``self._queue_mode`` 必须走唯一入口，不得写死值。
+
+        KB-PERF-044 D 之后，启动与设置页刷新都走 ``qt_web/modes.queue_mode_map``；
+        默认值仍读 defaults.yaml（F 项）。
+        """
+        with open(os.path.join(ROOT, "qt_web", "main.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("self._queue_mode = queue_mode_map(self.config)", src,
+                      "main.py 队列模式初始化必须走 queue_mode_map")
+        self.assertNotIn("_queue_mode = {", src,
+                         "main.py 不得再自己拼字典/写字面量默认值")
+        with open(os.path.join(ROOT, "qt_web", "modes.py"), encoding="utf-8") as f:
+            modes_src = f.read()
+        self.assertIn("queue_mode_default", modes_src,
+                      "queue_mode_map 必须读 defaults.yaml")
+
+    def test_apply_current_reads_default_table(self):
+        """app_actions.py 的 _apply_current 同样必须走唯一入口。"""
+        with open(os.path.join(ROOT, "qt_web", "api.py"), encoding="utf-8") as f:
+            src = f.read()
+        with open(os.path.join(ROOT, "controllers", "app_actions.py"), encoding="utf-8") as f:
+            src += "\n" + f.read()
+        self.assertIn("self.host.win._queue_mode = queue_mode_map(c)", src,
+                      "app_actions.py _apply_current 必须走 queue_mode_map")
+        self.assertNotIn("default=(mode", src,
+                         "api.py/app_actions.py 不得再写 default=(mode=='func2') 这类字面量")
+        self.assertNotIn("mode+'_queue_mode', default=", src,
+                         "队列模式默认值不得再散落在 api.py/app_actions.py")
+
+
+class LazyTranslationServiceTest(unittest.TestCase):
+    """S1（KB-PERF-043）：启动期不得构造多后端翻译服务。
+
+    ``TranslationService.__init__`` 会 ``import_module`` 四个后端；旧
+    ``qt_web/main.py`` 构造 ``TranslationManager`` 时直接传
+    ``self.app.translation_service`` / ``self.app.tts_service``，属性访问即
+    强制构造懒成员（``AppController.LAZY_MEMBERS``）。
+    """
+
+    def _fake_config(self):
+        class _Cfg:
+            def get(self, section, key, default=None):
+                return default
+
+        return _Cfg()
+
+    def test_constructor_does_not_call_the_factory(self):
+        from controllers.translation_manager import TranslationManager
+
+        calls = []
+
+        def factory():
+            calls.append(1)
+            return object()
+
+        tm = TranslationManager(self._fake_config(),
+                                tts_service=None,
+                                translation_service_factory=factory)
+        self.assertEqual(calls, [], "构造时不得解析翻译服务")
+        self.assertIsNone(tm._translation_service)
+
+    def test_service_is_resolved_once_on_first_use(self):
+        from controllers.translation_manager import TranslationManager
+
+        made = object()
+        calls = []
+
+        def factory():
+            calls.append(1)
+            return made
+
+        tm = TranslationManager(self._fake_config(),
+                                translation_service_factory=factory)
+        self.assertIs(tm.translation_service, made)
+        self.assertIs(tm.translation_service, made, "再次访问应复用同一实例")
+        self.assertEqual(calls, [1], "工厂只应被调用一次")
+
+    def test_explicit_service_is_returned_as_is(self):
+        from controllers.translation_manager import TranslationManager
+
+        made = object()
+        tm = TranslationManager(self._fake_config(), translation_service=made)
+        self.assertIs(tm.translation_service, made)
+
+    def test_main_init_does_not_touch_app_services(self):
+        """主窗口初始化不得提前访问 ``app.tts_service`` / 传实例。"""
+        with open(os.path.join(ROOT, "qt_web", "main.py"), encoding="utf-8") as f:
+            src = f.read()
+        start = "self.translation_manager = TranslationManager("
+        block = src[src.index(start):src.index("self.bridge = SignalBridge()")]
+        self.assertNotIn("self.app.tts_service", block,
+                         "初始化 TranslationManager 不得访问 app.tts_service"
+                         "（当前 tts 不参与翻译流程，访问只会强制构造懒成员）")
+        self.assertNotIn("translation_service=self.app", block,
+                         "不得把 app.translation_service 实例直接传入"
+                         "（属性访问会提前构造四后端），应传惰性工厂")
+
+
+class ShutdownBudgetTest(unittest.TestCase):
+    """Q2（KB-PERF-043）：三个扫描线程的等待必须共享一个总预算。
+
+    旧实现 ``for attr in SCAN_MODE_ATTRS: _wait_for_thread_stop(timeout=2.0)``
+    是串行等待，最坏 3×2.0 = 6.0 s。改为共享截止时间后总预算 2.0 s，
+    前面的线程超时后，后面的只能拿到剩余时间。
+    """
+
+    def test_scan_thread_wait_uses_shared_deadline(self):
+        import threading
+
+        import controllers.app_controller as ac_mod
+
+        class _FakeTime:
+            t = 0.0
+
+            def monotonic(self):
+                return self.t
+
+        fake = _FakeTime()
+        rec = []
+        delays = {"func3": 1.5, "manga_mode": 1.0, "game_mode": 1.0}
+
+        class _FakeCtl:
+            def __init__(self, delay):
+                self.delay = delay
+
+            def _wait_for_thread_stop(self, timeout=2.0):
+                rec.append(round(timeout, 3))
+                fake.t += min(self.delay, timeout)
+                return True
+
+        ac = ac_mod.AppController.__new__(ac_mod.AppController)
+        ac._lazy = {}
+        ac._build_lock = threading.RLock()
+        ac.config = None
+        ac.stop_all = lambda: None
+        ac._built = lambda name: (_FakeCtl(delays[name])
+                                  if name in ac.SCAN_MODE_ATTRS else None)
+
+        original_time = ac_mod.time
+        ac_mod.time = fake
+        try:
+            ac.shutdown()
+        finally:
+            ac_mod.time = original_time
+
+        self.assertTrue(rec, "至少应等待一个已构造的扫描线程")
+        self.assertLessEqual(
+            sum(rec), 2.6,
+            "扫描线程等待必须共享 2.0 s 总预算，不能各等 2.0 s（最坏 6.0 s）")
+        self.assertLess(rec[-1], 1.0, "后续等待应使用剩余预算")
+
+
+class WorkerStopWakeupTest(unittest.TestCase):
+    """Q4b（KB-PERF-043）：停止工作线程不得再等满 1.0 s 队列轮询。
+
+    实测（tools/measure_start_close.py）关闭链里 stop_worker 占 848~884 ms，
+    几乎全是 `request_queue.get(timeout=1.0)` 的空转；投停止哨兵后应回到毫秒级。
+    """
+
+    class _Cfg:
+        def get(self, *args, **kwargs):
+            return kwargs.get("default")
+
+    def _manager(self):
+        from controllers.translation_manager import TranslationManager
+
+        return TranslationManager(self._Cfg(), translation_service=object())
+
+    def test_stop_worker_returns_quickly_on_idle_worker(self):
+        import time
+
+        tm = self._manager()
+        tm.start_worker()
+        time.sleep(0.05)
+        started = time.perf_counter()
+        tm.stop_worker()
+        elapsed = time.perf_counter() - started
+        self.assertFalse(tm._worker_thread.is_alive(), "工作线程必须退出")
+        self.assertLess(elapsed, 0.3,
+                        f"必须靠哨兵唤醒，不能等队列轮询（实测 {elapsed * 1000:.0f} ms）")
+
+    def test_stop_sentinel_does_not_leak_into_next_run(self):
+        import time
+
+        tm = self._manager()
+        tm.start_worker()
+        time.sleep(0.05)
+        tm.stop_worker()
+        tm.start_worker()
+        time.sleep(0.08)
+        self.assertTrue(tm._worker_thread.is_alive(),
+                        "重启后线程不得被残留哨兵立刻打死")
+        tm.stop_worker()
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class OnDemandBackendRegistrationTest(unittest.TestCase):
+    """S4（KB-PERF-043）：构造 TranslationService 不得一次导入全部后端。
+
+    实测（tools/measure_close_path.py 同口径）：``import custom_openai`` 约
+    122~134 ms，而多数会话只用 GGUF。构造期只注册配置指定的后端，其余在
+    首次被加载/查询时才 ``ensure_backend``。
+    """
+
+    def _fresh(self):
+        from core.translation_service import TranslationService
+
+        saved = dict(TranslationService.AVAILABLE_MODELS)
+        TranslationService.AVAILABLE_MODELS.clear()
+        self.addCleanup(lambda: (TranslationService.AVAILABLE_MODELS.clear(),
+                                 TranslationService.AVAILABLE_MODELS.update(saved)))
+        return TranslationService
+
+    def test_constructor_registers_only_requested_backend(self):
+        TS = self._fresh()
+        svc = TS(model_name="gguf")
+        self.assertEqual(list(svc.AVAILABLE_MODELS), ["gguf"],
+                         "构造期只应注册配置指定的后端")
+        self.assertIn("gguf", svc.AVAILABLE_MODELS)
+
+    def test_ensure_backend_is_idempotent(self):
+        TS = self._fresh()
+        TS.ensure_backend("gguf")
+        first = TS.AVAILABLE_MODELS["gguf"]
+        TS.ensure_backend("gguf")
+        self.assertIs(TS.AVAILABLE_MODELS["gguf"], first, "重复调用应返回同一类")
+
+    def test_ensure_backend_registers_other_backend_on_demand(self):
+        TS = self._fresh()
+        TS(model_name="gguf")
+        self.assertNotIn("google", TS.AVAILABLE_MODELS,
+                         "未用到的后端不应提前注册")
+        TS.ensure_backend("google")
+        self.assertIn("google", TS.AVAILABLE_MODELS,
+                      "按需请求的后端应能注册成功")
+
+    def test_unknown_backend_is_none(self):
+        TS = self._fresh()
+        self.assertIsNone(TS.ensure_backend("no_such_backend"))

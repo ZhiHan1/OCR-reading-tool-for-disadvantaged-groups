@@ -164,7 +164,7 @@ elif idle_exit and pipeline.is_idle():
 
 | 层 | 位置 | 做法 |
 | --- | --- | --- |
-| ① 电源事件 | `qt_web/power_monitor.py` | 主窗口 `nativeEvent` 收 `WM_POWERBROADCAST`，`PBT_APMRESUME*` 时重启工作进程 |
+| ① 电源事件 | `qt_web/power_monitor.py`；入口：老 Web 主窗 `nativeEvent` / QML `qt_qml/main.py` 的 `QAbstractNativeEventFilter` | 收 `WM_POWERBROADCAST` 的 `PBT_APMRESUME*`，触发 `resumed` 由 `VoiceSession.handle_system_resume` 按需重启工作进程 |
 | ② 静音自检 | `qt_web/voice_pipeline.py::LiveCapture.silent_for()` | 连续 5 秒电平 < -60 dBFS 判定设备无声音，报可操作错误 |
 | ③ 延迟重连 | `VoiceSession._reconnect_if_pending()` | 唤醒时正录音则不打断，等回到 idle 补做 |
 
@@ -182,9 +182,14 @@ elif idle_exit and pipeline.is_idle():
 5. **只在实际采满 5 秒后才判定**，避免刚开口的几百毫秒被误报。
 6. **补做重连不能走 `_state('idle')`**，否则递归（`_state` 的 idle 分支
    又会调 `_reconnect_if_pending`）。
+7. **QML 版没有 `nativeEvent` 可 override**：`qt_qml/main.py` 的
+   `PowerNativeEventFilter` 装到 `QApplication`，把原生事件交给同一个 `PowerMonitor`；
+   `qt_qml/shell.py` 把 `resumed` 接到 `voice.handle_system_resume`、
+   `hotkey_engine.handle_system_resume` 与悬浮窗置顶重申，`shutdown()` 时卸载过滤器。
 
-守门测试：`tests/test_sleep_resume.py`（11 项，含反向验证：改坏
-monotonic/消息号/静音检测后对应测试全部 FAIL）。
+守门测试：`tests/test_sleep_resume.py`（14 项，含 QML 接线与 `PostMessageW` 实测）与
+`tests/test_qml_lifecycle.py`（临时配置离屏真加载 QML 窗口；反向验证：改坏
+monotonic / 消息号 / 静音检测 / 去掉 QML 过滤器或连接后对应测试全部 FAIL）。
 
 **诊断命令**（怀疑麦克风坏了时）：用 `core/audio_capture.input_devices()`
 列设备，再逐后端开流看峰值——说话时 > 0.01 才算正常，恒为 0 说明
@@ -241,6 +246,10 @@ user32.PostMessageW(wintypes.HWND(int(window.winId())), 0x0218,
 3. **唤醒后重建** → 新工作进程能正常 `_spawn()` 并处于 Running
 
 ⚠ 场景 1 与 2 之间要**间隔 > 3 秒**，否则第二条会被节流吞掉，看起来像 bug。
+
+QML 侧由 `tests/test_qml_lifecycle.py` 在临时配置下离屏真加载窗口验证接线与关闭生命周期；
+`tests/test_sleep_resume.py::QmlPowerWiringTest` 用上面的 `PostMessageW` 验证 QML
+原生事件过滤器确实把 `WM_POWERBROADCAST` 送进了 `PowerMonitor`。
 
 ## 8. 模型加载细节（`core/asr_service.py`）
 
@@ -841,4 +850,37 @@ IMMDevice: 0=QueryInterface 1=AddRef 2=Release
 
 前端验证：下拉 15 个选项 + 「跟随系统默认输入」、切换后 `config.yaml`
 `asr.device_name` 同步、恢复为空后状态一致。
+
+## 11. 自动输入到光标（cursor_input）（KB-ASR-022）
+
+模块：`qt_web/cursor_input.py`（`WindowsInput` + `CursorInput`）。识别结果按
+`Ctrl+V` 注入目标外部窗口，同时暂存/恢复用户剪贴板（`keep_clipboard` 由
+`asr.copy_to_clipboard` 控制）。
+
+**目标规则（2026-12-23，`tests/test_cursor_input.py` 守门）**
+
+- 只认**当前外部前台**：`begin()` 时 `observe()` 返回 `(hwnd, pid, hwndFocus)`；
+  仅当 `pid != os.getpid()` 才作为 `target`。从本程序内启动录音（本进程在前台）时
+  `target = None`，并提示先点目标输入光标——**不得回退到 `last_external`**。
+- `hwndFocus` 未知（`None`）拒绝写入：`_tick()` 检查 `not self.target[2]` 或
+  `current[2] != self.target[2]` 时丢弃本段并报告，避免串到同窗口另一个输入框。
+- 目标窗口切换/关闭/超时（2.5 s）同样丢弃本段并提示，文字保留在结果框；
+  `keys_down()` 时暂缓发送（不抢用户正在按的键）。
+- `cancel()` 清队列/目标/会话；切页/配置替换/关窗时调用。
+
+**`cancel_pending()`（无参，P2）**
+
+`do_copy_text` 成功写入剪贴板后调用：清空 `queue`（尚未发送的自动输入）、
+停 `backend._restore_timer`、清 `_clipboard_original` 与 `_clipboard_sequence`。
+避免用户刚手动复制完，稍后的自动输入又粘贴一次、或 `restore_clipboard`
+把旧剪贴板写回去。用户点「清空结果」目前不直接调它；复制成功是主要入口。
+
+---
+
+## 变更记录
+
+- 2026-12-23（P2）：新增 §11（KB-ASR-022）记录 `cursor_input` 目标规则
+  （只认当前外部前台、`hwndFocus` 未知拒绝写入）与 `cancel_pending()` 契约；
+  守门测试 `tests/test_cursor_input.py`、`tests/test_copy_text_api.py`、
+  真实 GUI 探针 `tools/probe_voice_result.py`。
 

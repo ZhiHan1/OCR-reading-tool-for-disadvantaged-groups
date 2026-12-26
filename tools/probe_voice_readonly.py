@@ -70,11 +70,14 @@ def main():
             time.sleep(0.02)
         return box.get("v")
 
-    # 等 app.js 初始化（bridge.connect 是异步的）
+    # 等 app.js 初始化（bridge.connect + 首次路由都是异步的）。
+    # 只看 router 存在不够：启动瞬间 router 对象已在、current() 仍为 null，
+    # 此时导航会被随后完成的首次路由覆盖回首页（表现为 no #asr-output）。
     for _ in range(60):
         try:
             if json.loads(call_js(
-                "JSON.stringify({r:!!(window.APP&&window.APP.router)})", 3
+                "JSON.stringify({r:!!(window.APP&&window.APP.router&&window.APP.router.current())})",
+                3,
             ) or "{}").get("r"):
                 break
         except Exception:
@@ -86,6 +89,13 @@ def main():
     call_js(NAV_JS)
     time.sleep(1.0)
     app.processEvents()
+    if not json.loads(call_js(
+        "JSON.stringify({has:!!document.getElementById('asr-output')})"
+    ) or "{}").get("has"):
+        # 首次路由若晚于导航，再切一次（仍分两次 runJavaScript）
+        call_js(NAV_JS)
+        time.sleep(0.8)
+        app.processEvents()
 
     before = json.loads(call_js(READ_JS) or "{}")
     if "error" in before:
